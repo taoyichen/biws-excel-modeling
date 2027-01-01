@@ -1,8 +1,9 @@
 """Strict Breaking Into Wall Street (BIWS) openpyxl styling, auditing & post-processing module.
 
-Implements the exact formatting conventions, RGB palette, 4-part custom number formats,
-cell provenance color-coding, Table of Contents generator, portable CAGR/error formulas,
-dual-axis Price-Volume & institutional IB charts, MD workbook hygiene (A1 cursor reset,
+Implements the exact formatting conventions, RGB palette, 4-part custom number formats
+(including 2-decimal FIG/Bank NIM, CET1, P/TBV, and basis-point formats), cell provenance
+color-coding, Table of Contents generator, portable CAGR/error formulas, dual-axis
+Bar+Line & Price-Volume institutional IB charts, MD workbook hygiene (A1 cursor reset,
 100% zoom, ToC active tab), non-destructive LibreOffice formula value caching, and
 MD-level formula, cross-sheet link, period-alignment, and color-provenance auditing.
 """
@@ -41,6 +42,7 @@ FILL_SUBHEADER_BLUE = "D9E1F2"   # Soft IB accent subheader fill
 CHART_NAVY = "002060"            # Primary institutional chart series fill / line stroke
 CHART_SLATE = "8EA9DB"           # Secondary institutional chart series fill
 CHART_VOLUME_FILL = "B4C6E7"     # Muted steel-blue volume column fill behind dark navy price line
+CHART_ACCENT_BURGUNDY = "C00000" # High-contrast institutional accent line for right-axis % margins/NIM
 
 BORDER_INPUT_GREY = "B2B2B2"     # RGB(178, 178, 178) - exact BIWS Input_Box thin grey border
 BORDER_BLACK = "000000"          # RGB(0, 0, 0) - table header & total underlines
@@ -48,7 +50,7 @@ COLOR_HYPERLINK = "0563C1"       # Standard Office hyperlink blue
 
 FONT_FAMILY = "Calibri"
 
-# Exact 6 BIWS Number_Format_Cycle strings (byte-identical to BIWS-Macros.xlam) plus IB companions
+# Exact 6 BIWS Number_Format_Cycle strings (byte-identical to BIWS-Macros.xlam) plus IB & FIG companions
 BIWS_FORMATS: dict[str, str] = {
     "currency_int": '_([$$-409]* #,##0_);_([$$-409]* (#,##0);_([$$-409]* "-"_);_(@_)',
     "accounting_int": '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)',
@@ -56,12 +58,15 @@ BIWS_FORMATS: dict[str, str] = {
     "accounting_dec1": '_(* #,##0.0_);_(* (#,##0.0);_(* "-"_);_(@_)',
     "currency_dec": '_([$$-409]* #,##0.00_);_([$$-409]* (#,##0.00);_([$$-409]* "-"??_);_(@_)',
     "accounting_dec": '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)',
-    "percent": '_(0.0%_);(0.0%);_("–"_);_(@_)',
+    "percent": '_(0.0%_);(0.0%);_("\u2013"_);_(@_)',
+    "percent_dec2": '_(0.00%_);(0.00%);_("\u2013"_);_(@_)',
     "integer": '#,##0_);(#,##0);-_);@_)',
-    "multiple": '_(0.0 x_);(0.0 x);_("–"_);_(@_)',
-    # Additional IB modeling companion formats
-    "percent_int": '_(0%_);(0%);_("–"_);_(@_)',
-    "bps": '#,##0" bps";(#,##0" bps");"-"',
+    "multiple": '_(0.0 x_);(0.0 x);_("\u2013"_);_(@_)',
+    "multiple_dec2": '_(0.00 x_);(0.00 x);_("\u2013"_);_(@_)',
+    # Additional IB & FIG modeling companion formats
+    "percent_int": '_(0%_);(0%);_("\u2013"_);_(@_)',
+    "bps": '_(#,##0" bps"_);(#,##0" bps");_("\u2013"_);_(@_)',
+    "bps_dec1": '_(#,##0.0" bps"_);(#,##0.0" bps");_("\u2013"_);_(@_)',
     "date": "yyyy-mm-dd",
     "month_year": "mmm-yy",
     "year": "0",
@@ -344,7 +349,7 @@ def style_ratio_row(
             continue
         is_plain_text = isinstance(val, str) and not val.startswith("=")
         if is_plain_text:
-            if val.strip() in ("–", "-", "N/A"):
+            if val.strip() in ("\u2013", "-", "N/A"):
                 c.alignment = Alignment(horizontal="right", vertical="center")
         elif fmt and c.number_format in (None, "", "General"):
             set_number_format(c, fmt)
@@ -495,6 +500,115 @@ def style_ib_column_chart(
         ser.graphicalProperties.solidFill = series_colors[idx % len(series_colors)]
 
 
+def add_bar_line_combo_chart(
+    ws,
+    anchor_cell: str,
+    cat_col: int,
+    bar_cols: list[int],
+    line_col: int,
+    header_row: int,
+    end_row: int,
+    title: str,
+    left_axis_title: str = "$ in Millions",
+    right_axis_title: str = "Margin / Rate (%)",
+    left_number_format: str = "$#,##0",
+    right_number_format: str = "0.00%",
+    bar_colors: tuple[str, ...] = (CHART_NAVY, CHART_SLATE, CHART_VOLUME_FILL),
+    line_color: str = CHART_ACCENT_BURGUNDY,
+    data_ws=None,
+    series_in_rows: bool = False,
+    cat_row: int | None = None,
+    bar_rows: list[int] | None = None,
+    line_row: int | None = None,
+    start_col: int | None = None,
+    end_col: int | None = None,
+    width: float = 16.5,
+    height: float = 10.5,
+) -> None:
+    """Adds a dual-axis institutional Bar (left axis) + Line (right axis) combo chart.
+
+    Supports both column-oriented staging tables (series_in_rows=False) and horizontal
+    fiscal-period staging blocks (series_in_rows=True, e.g. NII & PPNR bars vs. NIM % line).
+    """
+    from openpyxl.chart.text import RichText
+    from openpyxl.drawing.text import CharacterProperties, Paragraph, ParagraphProperties
+
+    src_ws = data_ws if data_ws is not None else ws
+    compact_ticks = RichText(
+        p=[Paragraph(pPr=ParagraphProperties(defRPr=CharacterProperties(sz=850)), endParaRPr=CharacterProperties(sz=850))]
+    )
+
+    bar_chart = BarChart()
+    bar_chart.type = "col"
+    bar_chart.grouping = "clustered"
+    bar_chart.title = title
+    bar_chart.width = width
+    bar_chart.height = height
+    bar_chart.x_axis.axId = 10
+    bar_chart.x_axis.axPos = "b"
+    bar_chart.x_axis.crossAx = 100
+    bar_chart.x_axis.majorGridlines = None
+    bar_chart.x_axis.delete = False
+    bar_chart.x_axis.txPr = compact_ticks
+
+    bar_chart.y_axis.axId = 100
+    bar_chart.y_axis.axPos = "l"
+    bar_chart.y_axis.crossAx = 10
+    bar_chart.y_axis.title = left_axis_title
+    bar_chart.y_axis.number_format = left_number_format
+    bar_chart.y_axis.majorGridlines = None
+    bar_chart.y_axis.delete = False
+
+    if series_in_rows:
+        if cat_row is None or not bar_rows or line_row is None or start_col is None or end_col is None:
+            raise ValueError("series_in_rows=True requires cat_row, bar_rows, line_row, start_col, and end_col.")
+        cats_ref = Reference(src_ws, min_col=start_col + 1, min_row=cat_row, max_col=end_col)
+        for r_idx in bar_rows:
+            b_ref = Reference(src_ws, min_col=start_col, min_row=r_idx, max_col=end_col)
+            bar_chart.add_data(b_ref, from_rows=True, titles_from_data=True)
+    else:
+        cats_ref = Reference(src_ws, min_col=cat_col, min_row=header_row + 1, max_row=end_row)
+        for c_idx in bar_cols:
+            b_ref = Reference(src_ws, min_col=c_idx, min_row=header_row, max_row=end_row)
+            bar_chart.add_data(b_ref, titles_from_data=True)
+    bar_chart.set_categories(cats_ref)
+    for idx, ser in enumerate(bar_chart.series):
+        ser.graphicalProperties.solidFill = bar_colors[idx % len(bar_colors)]
+
+    line_chart = LineChart()
+    line_chart.x_axis.axId = 10
+    line_chart.x_axis.axPos = "b"
+    line_chart.x_axis.crossAx = 200
+    line_chart.x_axis.majorGridlines = None
+    line_chart.x_axis.delete = False
+    line_chart.x_axis.txPr = compact_ticks
+
+    line_chart.y_axis.axId = 200
+    line_chart.y_axis.axPos = "r"
+    line_chart.y_axis.crossAx = 10
+    line_chart.y_axis.crosses = "max"
+    line_chart.y_axis.title = right_axis_title
+    line_chart.y_axis.number_format = right_number_format
+    line_chart.y_axis.majorGridlines = None
+    line_chart.y_axis.delete = False
+
+    if series_in_rows:
+        l_ref = Reference(src_ws, min_col=start_col, min_row=line_row, max_col=end_col)
+        line_chart.add_data(l_ref, from_rows=True, titles_from_data=True)
+    else:
+        l_ref = Reference(src_ws, min_col=line_col, min_row=header_row, max_row=end_row)
+        line_chart.add_data(l_ref, titles_from_data=True)
+    line_chart.set_categories(cats_ref)
+    if line_chart.series:
+        line_chart.series[0].graphicalProperties.line.solidFill = line_color
+        line_chart.series[0].graphicalProperties.line.width = 28575
+
+    bar_chart += line_chart
+    if bar_chart.legend is not None:
+        bar_chart.legend.position = "b"
+    ws.add_chart(bar_chart, anchor_cell)
+
+
 def add_price_volume_chart(
     ws,
     anchor_cell: str,
@@ -538,6 +652,9 @@ def add_price_volume_chart(
     vol_chart.y_axis.delete = False
 
     vol_chart.x_axis.txPr = compact_ticks
+    n_pts = max(0, end_row - header_row)
+    if width < 18.0 and n_pts >= 10:
+        vol_chart.x_axis.tickLblSkip = 2
     vol_ref = Reference(src_ws, min_col=volume_col, min_row=header_row, max_row=end_row)
     cats_ref = Reference(src_ws, min_col=date_col, min_row=header_row + 1, max_row=end_row)
     vol_chart.add_data(vol_ref, titles_from_data=True)
@@ -560,6 +677,8 @@ def add_price_volume_chart(
     line_chart.y_axis.delete = False
 
     line_chart.x_axis.txPr = compact_ticks
+    if width < 18.0 and n_pts >= 10:
+        line_chart.x_axis.tickLblSkip = 2
     price_ref = Reference(src_ws, min_col=price_col, min_row=header_row, max_row=end_row)
     line_chart.add_data(price_ref, titles_from_data=True)
     line_chart.set_categories(cats_ref)
@@ -576,14 +695,17 @@ def add_price_volume_chart(
     ws.add_chart(vol_chart, anchor_cell)
 
 
+_TEXT_FN_MASK_RE = re.compile(r'TEXT\s*\([^,]+,\s*"([^"]*)"\s*\)', re.IGNORECASE)
+
+
 def autofit_columns(
     ws,
     skip_rows: set[int] | None = None,
     min_width: int = 12,
-    max_width: int = 54,
+    max_width: int = 64,
     preserve_col_a_spacer: bool = True,
 ) -> None:
-    """Auto-fits worksheet column widths (accounting for bold headers & dynamic TEXT formulas)."""
+    """Auto-fits worksheet column widths (accounting for bold headers, indent, suffixes & dynamic TEXT formulas)."""
     if skip_rows is None:
         skip_rows = {1, 2, 3}
     merged_multi = {
@@ -607,18 +729,23 @@ def autofit_columns(
                 continue
             s = str(cell.value)
             is_bold = bool(cell.font and cell.font.bold)
+            indent_pad = int(getattr(cell.alignment, "indent", 0) or 0) * 2 if cell.alignment else 0
+            nf = str(cell.number_format or "")
+            suffix_pad = 4 if "bps" in nf else (2 if " x" in nf else 0)
             if s.startswith("="):
-                lits = _QUOTED_STR_RE.findall(s)
-                if lits and "&" in s:
-                    # Estimate rendered length of dynamic ="Label ("&TEXT(...)&")" strings
-                    lit_len = sum(max(0, len(tok) - 2) for tok in lits if "0" not in tok and "#" not in tok)
-                    est = lit_len + 7 * s.upper().count("TEXT(")
-                    char_w = int(round(est * (1.15 if is_bold else 1.05)))
+                if "&" in s and '"' in s:
+                    masks = _TEXT_FN_MASK_RE.findall(s)
+                    masked_s = _TEXT_FN_MASK_RE.sub("TEXT_PLACEHOLDER", s)
+                    lits = _QUOTED_STR_RE.findall(masked_s)
+                    lit_len = sum(max(0, len(tok) - 2) for tok in lits)
+                    mask_len = sum(max(5, len(m)) + 1 for m in masks)
+                    est = lit_len + mask_len + indent_pad
+                    char_w = int(round(est * (1.15 if is_bold else 1.06)))
                     best = max(best, max(13, char_w))
                 else:
-                    best = max(best, 13)
+                    best = max(best, 13 + suffix_pad)
             else:
-                char_w = int(round(len(s) * (1.18 if is_bold else 1.02)))
+                char_w = int(round((len(s) + indent_pad + suffix_pad) * (1.18 if is_bold else 1.02)))
                 best = max(best, char_w)
         ws.column_dimensions[col_letter].width = min(max(best + 4, min_width), max_width)
 
@@ -654,7 +781,7 @@ def audit_biws_model(
     check_colors: bool = False,
     wb_values: openpyxl.Workbook | None = None,
 ) -> list[str]:
-    """Runs MD-level institutional IB hygiene checks across an openpyxl Workbook.
+    """Runs MD-level institutional IB & FIG hygiene checks across an openpyxl Workbook.
 
     Flags:
     1. Missing B2 title on any visible tab.
@@ -666,7 +793,10 @@ def audit_biws_model(
     6. Optional BIWS cell-provenance color-code verification (check_colors=True, tolerating +/-1 RGB
        channel quantization from Google Sheets .xlsx exports).
     """
-    allowed_literals = {"0", "1", "0.5", "0.01", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "100", "360", "365"}
+    allowed_literals = {
+        "0", "1", "0.25", "0.5", "0.01", "2", "3", "4", "5", "6", "7", "8", "9",
+        "10", "12", "100", "360", "365", "1000", "10000",
+    }
     findings: list[str] = []
 
     visible_map = {ws.title: ws for ws in wb.worksheets if ws.sheet_state == "visible"}
@@ -807,8 +937,8 @@ def audit_biws_model(
 def _fix_dual_valax_order_xml(chart_xml_bytes: bytes) -> bytes:
     """Orders <valAx axPos='l'> before <valAx axPos='r'> in dual-axis combo charts.
 
-    Keeps <barChart> before <lineChart> so the dark navy Share Price line renders in front of
-    the Volume bars, while preventing LibreOffice from swapping left/right Y-axis titles.
+    Keeps <barChart> before <lineChart> so foreground line series render in front of
+    column bars, while preventing LibreOffice from swapping left/right Y-axis titles.
     """
     ns_c = "http://schemas.openxmlformats.org/drawingml/2006/chart"
     ns_a = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -939,7 +1069,7 @@ def render_visual_qa_previews(
     """Renders an .xlsx workbook or exported Google Sheets .pdf into per-page PNGs + a contact sheet.
 
     Enables closed-loop visual MD red-pen inspection for clipped labels, short #002060 banners,
-    interior '$' clutter, stray chart staging blocks, and dual-axis Price-Volume chart layering.
+    interior '$' clutter, stray chart staging blocks, and dual-axis combo chart layering.
     """
     src = Path(input_path).resolve()
     out = Path(out_dir).resolve()

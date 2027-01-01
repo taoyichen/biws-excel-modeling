@@ -1,9 +1,9 @@
 """Strict Breaking Into Wall Street (BIWS) Google Sheets API v4 styling, auditing & cross-compilation engine.
 
-Brings 100% BIWS formatting, provenance color-coding, 4-part accounting number formats,
-#gid Table of Contents generation, institutional IB charts, and Managing Director (MD)
-hygiene auditing to Google Sheets (via google-api-python-client, gspread.batch_update,
-Workspace REST APIs, or direct .xlsx -> Google Sheets cross-compilation).
+Brings 100% BIWS formatting, provenance color-coding, 4-part accounting number formats
+(including 2-decimal FIG/Bank NIM, CET1, P/TBV, and basis-point formats), #gid Table of Contents
+generation, institutional IB column & dual-axis combo charts, Managing Director (MD) hygiene
+auditing, and full grid + embedded chart .xlsx -> Google Sheets cross-compilation.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ FILL_BANNER_NAVY = "002060"      # IB dark navy section banner fill RGB(0, 32, 9
 CHART_NAVY = "002060"
 CHART_SLATE = "8EA9DB"
 CHART_VOLUME_FILL = "B4C6E7"
+CHART_ACCENT_BURGUNDY = "C00000"
 
 BORDER_INPUT_GREY = "B2B2B2"     # Thin 4-sided input box border RGB(178, 178, 178)
 BORDER_BLACK = "000000"
@@ -45,11 +46,14 @@ GSHEETS_BIWS_FORMATS: dict[str, tuple[str, str]] = {
     "accounting_dec1": ("NUMBER", '_(* #,##0.0_);_(* (#,##0.0);_(* "-"_);_(@_)'),
     "currency_dec": ("NUMBER", '_("$"* #,##0.00_);_("$"* (#,##0.00);_("$"* "-"??_);_(@_)'),
     "accounting_dec": ("NUMBER", '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'),
-    "percent": ("NUMBER", '_(0.0%_);(0.0%);_("–"_);_(@_)'),
+    "percent": ("NUMBER", '_(0.0%_);(0.0%);_("\u2013"_);_(@_)'),
+    "percent_dec2": ("NUMBER", '_(0.00%_);(0.00%);_("\u2013"_);_(@_)'),
     "integer": ("NUMBER", '#,##0_);(#,##0);-_);@_)'),
-    "multiple": ("NUMBER", '_(0.0" x"_);(0.0" x");_("–"_);_(@_)'),
-    "percent_int": ("NUMBER", '_(0%_);(0%);_("–"_);_(@_)'),
-    "bps": ("NUMBER", '#,##0" bps";(#,##0" bps");"-"'),
+    "multiple": ("NUMBER", '_(0.0" x"_);(0.0" x");_("\u2013"_);_(@_)'),
+    "multiple_dec2": ("NUMBER", '_(0.00" x"_);(0.00" x");_("\u2013"_);_(@_)'),
+    "percent_int": ("NUMBER", '_(0%_);(0%);_("\u2013"_);_(@_)'),
+    "bps": ("NUMBER", '_(#,##0" bps"_);(#,##0" bps");_("\u2013"_);_(@_)'),
+    "bps_dec1": ("NUMBER", '_(#,##0.0" bps"_);(#,##0.0" bps");_("\u2013"_);_(@_)'),
     "date": ("DATE", "yyyy-mm-dd"),
     "month_year": ("DATE", "mmm-yy"),
     "year": ("NUMBER", "0"),
@@ -75,6 +79,9 @@ _XLFN_SHEET_TOC_RE = re.compile(r"^=_xlfn\.SHEET\(INDIRECT\(.*\)\)$", re.IGNOREC
 _NON_PORTABLE_FUNC_RE = re.compile(r"\b(?:LET|LAMBDA|MAKEARRAY|MAP|REDUCE|SCAN|BYROW|BYCOL|XLOOKUP|XMATCH|TABLE)\s*\(", re.IGNORECASE)
 _CROSS_SHEET_CELL_RE = re.compile(
     r"(?:'((?:[^']|'')+)'|(?<![A-Za-z0-9_$'])([A-Za-z_][A-Za-z0-9_.]*))!(\$?[A-Za-z]{1,3})(\$?[1-9][0-9]*)(?!\s*:)"
+)
+_CHART_REF_RE = re.compile(
+    r"^(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!\$([A-Za-z]{1,3})\$(\d+)(?::\$([A-Za-z]{1,3})\$(\d+))?$"
 )
 _PERIOD_YEAR_RE = re.compile(r"^(?:FY)?(20\d{2})\s*(?:[AEP]|/\s*(?:PF|Close))?$", re.IGNORECASE)
 _ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#ERROR!")
@@ -169,8 +176,13 @@ def excel_fmt_to_gsheets(excel_fmt: str | None) -> dict[str, str] | None:
     if excel_fmt in GSHEETS_BIWS_FORMATS:
         fmt_type, pattern = GSHEETS_BIWS_FORMATS[excel_fmt]
         return {"type": fmt_type, "pattern": pattern}
+    if re.match(r"^[a-z][a-z0-9_]*$", excel_fmt):
+        raise ValueError(
+            f"Unknown Google Sheets BIWS format key {excel_fmt!r}; valid keys: {sorted(GSHEETS_BIWS_FORMATS)}"
+        )
     pattern = excel_fmt.replace("[$$-409]", '"$"')
     pattern = pattern.replace("_(0.0 x_)", '_(0.0" x"_)').replace("(0.0 x)", '(0.0" x")')
+    pattern = pattern.replace("_(0.00 x_)", '_(0.00" x"_)').replace("(0.00 x)", '(0.00" x")')
     fmt_type = "DATE" if any(tok in pattern.lower() for tok in ("yyyy", "mmm", "dd")) else "NUMBER"
     return {"type": fmt_type, "pattern": pattern}
 
@@ -179,7 +191,6 @@ def excel_formula_to_gsheets(formula: str, row_1based: int | None = None) -> str
     """Translates Excel-specific BIWS formulas (such as _xlfn.SHEET on ToC) to portable Google Sheets formulas."""
     clean = formula.strip()
     if _XLFN_SHEET_TOC_RE.match(clean):
-        # Google Sheets lacks Excel's SHEET() function; ToC rows start at row 5 for tab #2 -> =ROW()-3
         return "=ROW()-3"
     if "_xlfn." in clean:
         clean = clean.replace("_xlfn.", "")
@@ -466,6 +477,74 @@ def gsheets_column_chart_request(
     }
 
 
+def gsheets_bar_line_combo_chart_request(
+    sheet_id: int,
+    anchor_row_1based: int,
+    anchor_col_1based: int,
+    domain_range: dict[str, int],
+    bar_series_ranges: list[dict[str, int]],
+    line_series_range: dict[str, int],
+    title: str,
+    left_axis_title: str = "$ in Millions",
+    right_axis_title: str = "Margin / Rate (%)",
+    bar_colors: tuple[str, ...] = (CHART_NAVY, CHART_SLATE, CHART_VOLUME_FILL),
+    line_color: str = CHART_ACCENT_BURGUNDY,
+    width_px: int = 740,
+    height_px: int = 380,
+) -> dict[str, Any]:
+    """Builds a dual-axis institutional Bar (LEFT_AXIS) + Line (RIGHT_AXIS) COMBO chart in Google Sheets."""
+    series_specs: list[dict[str, Any]] = [
+        {
+            "series": {"sourceRange": {"sources": [b_rng]}},
+            "type": "COLUMN",
+            "targetAxis": "LEFT_AXIS",
+            "color": hex_to_gsheets_rgb(bar_colors[idx % len(bar_colors)]),
+        }
+        for idx, b_rng in enumerate(bar_series_ranges)
+    ]
+    series_specs.append(
+        {
+            "series": {"sourceRange": {"sources": [line_series_range]}},
+            "type": "LINE",
+            "targetAxis": "RIGHT_AXIS",
+            "color": hex_to_gsheets_rgb(line_color),
+            "lineStyle": {"width": 3, "type": "SOLID"},
+        }
+    )
+    return {
+        "addChart": {
+            "chart": {
+                "spec": {
+                    "title": title,
+                    "basicChart": {
+                        "chartType": "COMBO",
+                        "legendPosition": "BOTTOM_LEGEND",
+                        "headerCount": 1,
+                        "axis": [
+                            {"position": "BOTTOM_AXIS"},
+                            {"position": "LEFT_AXIS", "title": left_axis_title},
+                            {"position": "RIGHT_AXIS", "title": right_axis_title},
+                        ],
+                        "domains": [{"domain": {"sourceRange": {"sources": [domain_range]}}}],
+                        "series": series_specs,
+                    },
+                },
+                "position": {
+                    "overlayPosition": {
+                        "anchorCell": {
+                            "sheetId": sheet_id,
+                            "rowIndex": anchor_row_1based - 1,
+                            "columnIndex": anchor_col_1based - 1,
+                        },
+                        "widthPixels": width_px,
+                        "heightPixels": height_px,
+                    }
+                },
+            }
+        }
+    }
+
+
 def gsheets_price_volume_chart_request(
     sheet_id: int,
     anchor_row_1based: int,
@@ -476,6 +555,7 @@ def gsheets_price_volume_chart_request(
     price_col: int,
     volume_col: int,
     title: str = "Share Price & Trading Volume",
+    data_sheet_id: int | None = None,
     width_px: int = 760,
     height_px: int = 400,
 ) -> dict[str, Any]:
@@ -485,9 +565,10 @@ def gsheets_price_volume_chart_request(
     - Series 1: Share Price ($) as #002060 dark navy foreground line on LEFT_AXIS.
     - Bottom legend so 12-month category labels render cleanly on a single line.
     """
-    dom_rng = grid_range(sheet_id, header_row, end_row, date_col, date_col)
-    vol_rng = grid_range(sheet_id, header_row, end_row, volume_col, volume_col)
-    px_rng = grid_range(sheet_id, header_row, end_row, price_col, price_col)
+    src_sid = data_sheet_id if data_sheet_id is not None else sheet_id
+    dom_rng = grid_range(src_sid, header_row, end_row, date_col, date_col)
+    vol_rng = grid_range(src_sid, header_row, end_row, volume_col, volume_col)
+    px_rng = grid_range(src_sid, header_row, end_row, price_col, price_col)
     return {
         "addChart": {
             "chart": {
@@ -540,12 +621,7 @@ def build_gsheets_toc_requests(
     toc_sheet_id: int,
     content_sheets: list[tuple[int, str, str]],
 ) -> list[dict[str, Any]]:
-    """Generates batchUpdate requests to populate a dynamic front 'ToC' tab with native #gid hyperlinks.
-
-    Args:
-        toc_sheet_id: Google Sheets numeric sheetId (gid) of the front 'ToC' tab.
-        content_sheets: List of (sheet_id, tab_title, b2_description) for each visible model tab.
-    """
+    """Generates batchUpdate requests to populate a dynamic front 'ToC' tab with native #gid hyperlinks."""
     reqs = gsheets_init_sheet_requests(toc_sheet_id, hide_gridlines=True, col_a_px=28)
 
     header_rows = [
@@ -799,21 +875,13 @@ def audit_gsheets_model(
     spreadsheet_json: dict[str, Any],
     check_colors: bool = False,
 ) -> list[str]:
-    """Runs MD-level institutional IB hygiene checks across a Google Sheets includeGridData JSON payload.
-
-    Flags:
-    1. Missing B2 title on any visible tab.
-    2. Formula evaluation errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #ERROR!) and Excel-only
-       or non-universal functions (_xlfn., TABLE, LET, LAMBDA, XLOOKUP) that break Excel round-trips.
-    3. Buried magic numbers inside formulas and hardcoded blue values inside projected ('E'/'P') columns.
-    4. Dead cross-sheet links referencing non-existent tabs or empty cells (catching off-by-one column shifts).
-    5. Forward cross-sheet period-header mismatches (e.g. a 2026E cell linking forward to a 2027E column).
-    6. Optional BIWS cell-provenance color-code verification (check_colors=True).
-    """
-    allowed_literals = {"0", "1", "0.5", "0.01", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "100", "360", "365"}
+    """Runs MD-level institutional IB & FIG hygiene checks across a Google Sheets includeGridData JSON payload."""
+    allowed_literals = {
+        "0", "1", "0.25", "0.5", "0.01", "2", "3", "4", "5", "6", "7", "8", "9",
+        "10", "12", "100", "360", "365", "1000", "10000",
+    }
     findings: list[str] = []
 
-    # First pass: index all visible sheet grids and per-(row, col) active period year headers
     all_sheets: dict[str, dict[tuple[int, int], dict[str, Any]]] = {}
     sheet_bounds: dict[str, tuple[int, int]] = {}
     cell_period_year: dict[tuple[str, int, int], int] = {}
@@ -860,7 +928,6 @@ def audit_gsheets_model(
             for c, yr in active_years.items():
                 cell_period_year[(title, r, c)] = yr
 
-    # Second pass: run MD checks across every visible sheet
     for title, sheet_rows in all_sheets.items():
         max_r, max_c = sheet_bounds[title]
         b2 = (sheet_rows.get((2, 2)) or {}).get("userEnteredValue") or {}
@@ -901,7 +968,6 @@ def audit_gsheets_model(
                 col_let = _col_idx_to_letter(c)
                 coord = f"{col_let}{r}"
 
-                # Check cached effectiveValue / formattedValue errors
                 eff_val = cell.get("effectiveValue") or {}
                 fmt_val = str(cell.get("formattedValue") or "")
                 if "errorValue" in eff_val or any(tok in fmt_val for tok in _ERROR_TOKENS):
@@ -920,7 +986,6 @@ def audit_gsheets_model(
                             f"[{title}!{coord}] Non-universal function '{m_np.group(0).rstrip('(').strip()}' in {f_str!r}; use portable Excel+Sheets algebra."
                         )
 
-                    # Cross-sheet dead-link & forward period-header mismatch checks
                     src_yr = cell_period_year.get((title, r, c))
                     for m_ref in _CROSS_SHEET_CELL_RE.finditer(unquoted_full):
                         raw_sheet = (m_ref.group(1) or m_ref.group(2)).replace("''", "'")
@@ -984,14 +1049,180 @@ def audit_gsheets_model(
     return findings
 
 
+def _parse_openpyxl_ref_to_grid_range(
+    ref_str: str | None,
+    sheet_id_map: dict[str, int],
+) -> tuple[int, int, int, int, int] | None:
+    """Parses an openpyxl chart formula ref ('Assumptions!$B$81:$B$92') into (sid, r1, r2, c1, c2)."""
+    if not ref_str:
+        return None
+    m = _CHART_REF_RE.match(ref_str.strip())
+    if not m:
+        return None
+    sh_name = (m.group(1) or m.group(2)).replace("''", "'")
+    if sh_name not in sheet_id_map:
+        return None
+    c1 = _col_letter_to_idx(m.group(3))
+    r1 = int(m.group(4))
+    c2 = _col_letter_to_idx(m.group(5)) if m.group(5) else c1
+    r2 = int(m.group(6)) if m.group(6) else r1
+    return (sheet_id_map[sh_name], min(r1, r2), max(r1, r2), min(c1, c2), max(c1, c2))
+
+
+def _extract_chart_title_text(title_obj: Any) -> str:
+    if title_obj is None:
+        return ""
+    if isinstance(title_obj, str):
+        return title_obj
+    tx = getattr(title_obj, "tx", None)
+    if tx and getattr(tx, "rich", None):
+        parts = []
+        for p in getattr(tx.rich, "paragraphs", []) or []:
+            for r in getattr(p, "r", []) or []:
+                if getattr(r, "t", None):
+                    parts.append(str(r.t))
+        if parts:
+            return "".join(parts)
+    return ""
+
+
+def _openpyxl_chart_to_gsheets_request(
+    chart_obj: Any,
+    host_sid: int,
+    sheet_id_map: dict[str, int],
+) -> dict[str, Any] | None:
+    """Translates an openpyxl BarChart or composite BarChart+LineChart into a Google Sheets addChart request."""
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    anchor = getattr(chart_obj, "anchor", None)
+    anchor_r, anchor_c = 1, 1
+    if isinstance(anchor, str):
+        anchor_r, anchor_c = coordinate_to_tuple(anchor)
+    else:
+        fr = getattr(anchor, "_from", None)
+        if fr is not None:
+            anchor_r = int(getattr(fr, "row", 0)) + 1
+            anchor_c = int(getattr(fr, "col", 0)) + 1
+
+    width_px = max(360, int(round(float(getattr(chart_obj, "width", 16.0) or 16.0) * 38)))
+    height_px = max(240, int(round(float(getattr(chart_obj, "height", 10.0) or 10.0) * 36)))
+    title_str = _extract_chart_title_text(getattr(chart_obj, "title", None))
+
+    sub_charts = [chart_obj] + list(getattr(chart_obj, "_charts", []) or [])
+    is_combo = len(sub_charts) > 1
+
+    domain_grid: dict[str, int] | None = None
+    series_specs: list[dict[str, Any]] = []
+    left_title = ""
+    right_title = ""
+    palette = (CHART_NAVY, CHART_SLATE, CHART_VOLUME_FILL)
+
+    for sub_idx, sc in enumerate(sub_charts):
+        cls_name = sc.__class__.__name__.lower()
+        s_type = "LINE" if "line" in cls_name else "COLUMN"
+        y_ax = getattr(sc, "y_axis", None)
+        ax_pos = getattr(y_ax, "axPos", None) or ("r" if (is_combo and sub_idx > 0) else "l")
+        target_axis = "RIGHT_AXIS" if ax_pos == "r" else "LEFT_AXIS"
+        y_title = _extract_chart_title_text(getattr(y_ax, "title", None))
+        if target_axis == "RIGHT_AXIS" and y_title:
+            right_title = y_title
+        elif target_axis == "LEFT_AXIS" and y_title:
+            left_title = y_title
+
+        for ser_i, ser in enumerate(getattr(sc, "series", []) or []):
+            val_ref = getattr(getattr(ser, "val", None), "numRef", None)
+            val_f = getattr(val_ref, "f", None)
+            parsed_val = _parse_openpyxl_ref_to_grid_range(val_f, sheet_id_map)
+            if not parsed_val:
+                continue
+            v_sid, vr1, vr2, vc1, vc2 = parsed_val
+
+            title_ref = getattr(getattr(ser, "title", None), "strRef", None)
+            parsed_t = _parse_openpyxl_ref_to_grid_range(getattr(title_ref, "f", None), sheet_id_map)
+            if parsed_t and parsed_t[0] == v_sid:
+                vr1 = min(vr1, parsed_t[1])
+                vc1 = min(vc1, parsed_t[3])
+
+            if domain_grid is None:
+                cat_obj = getattr(ser, "cat", None)
+                cat_ref = getattr(cat_obj, "numRef", None) or getattr(cat_obj, "strRef", None)
+                parsed_cat = _parse_openpyxl_ref_to_grid_range(getattr(cat_ref, "f", None), sheet_id_map)
+                if parsed_cat:
+                    csid, cr1, cr2, cc1, cc2 = parsed_cat
+                    if cr1 == vr1 + 1 and cr2 == vr2:
+                        cr1 = vr1
+                    elif cc1 == vc1 + 1 and cc2 == vc2:
+                        cc1 = vc1
+                    domain_grid = grid_range(csid, cr1, cr2, cc1, cc2)
+
+            color_hex = palette[ser_i % len(palette)]
+            gp = getattr(ser, "graphicalProperties", None)
+            if gp is not None:
+                if s_type == "LINE" and getattr(getattr(gp, "line", None), "solidFill", None):
+                    sf = getattr(gp.line.solidFill, "srgbClr", None) or gp.line.solidFill
+                    if isinstance(sf, str) and len(sf) in (6, 8):
+                        color_hex = sf[-6:]
+                elif getattr(gp, "solidFill", None):
+                    sf = getattr(gp.solidFill, "srgbClr", None) or gp.solidFill
+                    if isinstance(sf, str) and len(sf) in (6, 8):
+                        color_hex = sf[-6:]
+
+            spec_entry: dict[str, Any] = {
+                "series": {"sourceRange": {"sources": [grid_range(v_sid, vr1, vr2, vc1, vc2)]}},
+                "targetAxis": target_axis,
+                "color": hex_to_gsheets_rgb(color_hex),
+            }
+            if is_combo:
+                spec_entry["type"] = s_type
+                if s_type == "LINE":
+                    spec_entry["lineStyle"] = {"width": 3, "type": "SOLID"}
+            series_specs.append(spec_entry)
+
+    if not series_specs or domain_grid is None:
+        return None
+
+    axes = [{"position": "BOTTOM_AXIS"}, {"position": "LEFT_AXIS", "title": left_title}]
+    if is_combo and any(s.get("targetAxis") == "RIGHT_AXIS" for s in series_specs):
+        axes.append({"position": "RIGHT_AXIS", "title": right_title})
+
+    return {
+        "addChart": {
+            "chart": {
+                "spec": {
+                    "title": title_str,
+                    "basicChart": {
+                        "chartType": "COMBO" if is_combo else "COLUMN",
+                        "legendPosition": "BOTTOM_LEGEND",
+                        "headerCount": 1,
+                        "axis": axes,
+                        "domains": [{"domain": {"sourceRange": {"sources": [domain_grid]}}}],
+                        "series": series_specs,
+                    },
+                },
+                "position": {
+                    "overlayPosition": {
+                        "anchorCell": {
+                            "sheetId": host_sid,
+                            "rowIndex": anchor_r - 1,
+                            "columnIndex": anchor_c - 1,
+                        },
+                        "widthPixels": width_px,
+                        "heightPixels": height_px,
+                    }
+                },
+            }
+        }
+    }
+
+
 def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
     """Cross-compiles an audited BIWS .xlsx model into Google Sheets API v4 create + batchUpdate JSON payloads.
 
     Automatically translates:
-    1. Excel [$$-409] LCID & '0.0 x' number formats -> Google Sheets 4-part custom NUMBER/DATE patterns.
+    1. Excel [$$-409] LCID & '0.0 x'/'0.00 x' number formats -> Google Sheets 4-part custom NUMBER/DATE patterns.
     2. Excel ToC =_xlfn.SHEET(...) -> =ROW()-3 and #'Tab'!A1 hyperlinks -> native #gid=<sheetId> links.
     3. Exact openpyxl RGB fonts, fills, borders (including DOUBLE bottom underlines), merges, freeze panes,
-       column pixel widths, and showGridLines=False -> Google Sheets spreadsheets.create & batchUpdate payloads.
+       column pixel widths, showGridLines=False, and embedded Bar/Combo charts -> Google Sheets batchUpdate payloads.
     """
     import openpyxl
 
@@ -1031,7 +1262,7 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                     "title": ws.title,
                     "index": sid,
                     "gridProperties": {
-                        "rowCount": max(ws.max_row + 20, 50),
+                        "rowCount": max(ws.max_row + 25, 50),
                         "columnCount": max(ws.max_column + 5, 15),
                         "hideGridlines": hide_grid,
                         "frozenRowCount": frozen_r,
@@ -1155,6 +1386,11 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                     }
                 }
             )
+
+        for chart_obj in getattr(ws, "_charts", []) or []:
+            chart_req = _openpyxl_chart_to_gsheets_request(chart_obj, sid, sheet_id_map)
+            if chart_req is not None:
+                batch_requests.append(chart_req)
 
     simulated_grid = {
         "properties": {"title": Path(xlsx_path).stem},
