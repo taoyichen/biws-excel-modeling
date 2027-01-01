@@ -865,16 +865,111 @@ def recalc_and_cache_values(xlsx_path: str | Path, timeout: int = 45) -> None:
     shutil.move(tmp_zip, xlsx_path)
 
 
+def render_visual_qa_previews(
+    input_path: str | Path,
+    out_dir: str | Path,
+    scale: float = 2.0,
+    max_pages: int = 20,
+    timeout: int = 45,
+) -> dict[str, object]:
+    """Renders an .xlsx workbook or exported Google Sheets .pdf into per-page PNGs + a contact sheet.
+
+    Enables closed-loop visual MD red-pen inspection for clipped labels, short #002060 banners,
+    interior '$' clutter, stray chart staging blocks, and dual-axis Price-Volume chart layering.
+    """
+    src = Path(input_path).resolve()
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    if src.suffix.lower() == ".pdf":
+        pdf_path = src
+    else:
+        with tempfile.TemporaryDirectory(prefix="biws_pdf_") as lo_profile:
+            subprocess.run(
+                [
+                    "libreoffice",
+                    f"-env:UserInstallation=file://{lo_profile}",
+                    "--headless", "--nologo", "--nolockcheck", "--norestore",
+                    "--calc", "--convert-to", "pdf",
+                    "--outdir", str(out),
+                    str(src),
+                ],
+                env={**os.environ, "HOME": "/tmp", "TMPDIR": "/tmp"},
+                timeout=timeout,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        pdf_path = out / f"{src.stem}.pdf"
+
+    page_paths: list[Path] = []
+    contact_sheet_path: Path | None = None
+
+    try:
+        import pypdfium2 as pdfium
+        from PIL import Image
+
+        doc = pdfium.PdfDocument(str(pdf_path))
+        tiles = []
+        try:
+            n_pages = min(len(doc), max_pages)
+            cols = 2 if n_pages <= 4 else 3
+            tw = 900 if cols == 2 else 720
+            for i in range(n_pages):
+                im = doc[i].render(scale=scale).to_pil().convert("RGB")
+                img_p = out / f"{src.stem}_page_{i + 1}.png"
+                im.save(str(img_p))
+                page_paths.append(img_p)
+                tiles.append(im.resize((tw, max(1, int(round(im.height * tw / max(1, im.width)))))))
+        finally:
+            doc.close()
+
+        if tiles:
+            th = max(t.height for t in tiles)
+            rows = (len(tiles) + cols - 1) // cols
+            sheet = Image.new("RGB", (cols * (tw + 10) + 10, rows * (th + 10) + 10), (64, 64, 64))
+            for idx, t in enumerate(tiles):
+                sheet.paste(t, (10 + (idx % cols) * (tw + 10), 10 + (idx // cols) * (th + 10)))
+            contact_sheet_path = out / f"{src.stem}_contact_sheet.png"
+            sheet.save(str(contact_sheet_path))
+    except ImportError:
+        prefix = out / f"{src.stem}_page"
+        subprocess.run(
+            ["pdftoppm", "-png", "-r", "150", str(pdf_path), str(prefix)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        page_paths = sorted(out.glob(f"{src.stem}_page*.png"))
+
+    return {
+        "pdf_path": pdf_path,
+        "page_paths": page_paths,
+        "contact_sheet_path": contact_sheet_path,
+    }
+
+
 def _cli() -> None:
-    parser = argparse.ArgumentParser(description="Apply strict BIWS formatting, ToC, caching, and MD audit to an .xlsx workbook.")
-    parser.add_argument("xlsx_path", help="Path to the .xlsx file to post-process in place.")
+    parser = argparse.ArgumentParser(
+        description="Apply strict BIWS formatting, ToC, non-destructive caching, MD audit, and visual PDF/PNG QA rendering."
+    )
+    parser.add_argument("xlsx_path", help="Path to the .xlsx workbook (or exported .pdf when used with --render-qa).")
     parser.add_argument("--no-toc", action="store_true", help="Skip creating/updating the front ToC tab.")
     parser.add_argument("--print-mode", action="store_true", help="Apply Print_Format (all black fonts, no gridlines).")
     parser.add_argument("--recalc", action="store_true", help="Cache formula values via headless LibreOffice without overwriting openpyxl styles.")
     parser.add_argument("--audit", action="store_true", help="Run MD-level IB hygiene audit and fail on violations.")
     parser.add_argument("--audit-only", action="store_true", help="Audit an existing .xlsx (such as a Google Sheets export) without modifying it.")
     parser.add_argument("--check-colors", action="store_true", help="Verify cell-provenance font colors (#0000FF/#00B050/#000000/#FF0000) during audit.")
+    parser.add_argument("--render-qa", metavar="OUT_DIR", help="Render PDF, per-page PNGs, and a contact-sheet PNG into OUT_DIR for visual MD review.")
     args = parser.parse_args()
+
+    target = Path(args.xlsx_path)
+    if target.suffix.lower() == ".pdf":
+        if not args.render_qa:
+            parser.error("PDF input requires --render-qa OUT_DIR.")
+        res = render_visual_qa_previews(target, args.render_qa)
+        print(f"Rendered {len(res['page_paths'])} visual QA pages -> {args.render_qa} (contact_sheet={res['contact_sheet_path']})")
+        return
 
     wb = openpyxl.load_workbook(args.xlsx_path, data_only=False)
     if args.audit_only:
@@ -885,6 +980,9 @@ def _cli() -> None:
                 print(f"MD AUDIT ISSUE: {item}")
             raise SystemExit(1)
         print(f"Passed read-only BIWS MD audit on {args.xlsx_path} (0 issues).")
+        if args.render_qa:
+            res = render_visual_qa_previews(target, args.render_qa)
+            print(f"Rendered {len(res['page_paths'])} visual QA pages -> {args.render_qa} (contact_sheet={res['contact_sheet_path']})")
         return
 
     finalize_biws_workbook(wb, build_toc=not args.no_toc, print_mode=args.print_mode)
@@ -897,6 +995,9 @@ def _cli() -> None:
     wb.save(args.xlsx_path)
     if args.recalc:
         recalc_and_cache_values(args.xlsx_path)
+    if args.render_qa:
+        res = render_visual_qa_previews(target, args.render_qa)
+        print(f"Rendered {len(res['page_paths'])} visual QA pages -> {args.render_qa} (contact_sheet={res['contact_sheet_path']})")
     print(f"Finalized BIWS formatting on {args.xlsx_path} (toc={not args.no_toc}, print_mode={args.print_mode}, recalc={args.recalc})")
 
 

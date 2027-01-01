@@ -1,22 +1,21 @@
 # biws-excel-modeling
 
-An AI agent skill and dual Python styling, auditing, and cross-compilation toolkit for building institutional investment banking (IB) financial models in **both Microsoft Excel (`.xlsx`) and Google Sheets** — strictly aligned with **Breaking Into Wall Street (BIWS)** conventions, Managing Director (MD) review standards, and the desktop `BIWS-Macros.xlam` add-in (`Color_Code`, `Input_Box`, `Number_Format_Cycle`, `Print_Format`, `Price_Volume_Graph`, and `Insert_TOC`).
+An AI agent skill, closed-loop Managing Director (MD) QA playbook, and dual Python styling, auditing, visual-preview, and cross-compilation toolkit for building institutional investment banking (IB) financial models in **both Microsoft Excel (`.xlsx`) and Google Sheets** — strictly aligned with **Breaking Into Wall Street (BIWS)** conventions and the desktop `BIWS-Macros.xlam` add-in (`Color_Code`, `Input_Box`, `Number_Format_Cycle`, `Print_Format`, `Price_Volume_Graph`, and `Insert_TOC`).
 
 ## Contents
 
-- `SKILL.md` - Agent skill specification covering dual surface routing (Excel `.xlsx` vs. Google Sheets Workspace agents & API v4), BIWS RGB palette rules, platform-adapted 4-part custom accounting formats, `B2` title & dynamic `ToC` contracts (`_xlfn.SHEET` in Excel vs. `=ROW()-3` + `#gid=<sheetId>` in Google Sheets), 7 real-world Google Sheets MD layout/formula safeguards, and institutional IB sign-off rules (3-Statement, DCF, LBO, M&A Merger/PPA/Accretion-Dilution).
-- `scripts/biws_style.py` - Reusable `openpyxl` Excel (`.xlsx`) styling, charting, non-destructive LibreOffice `<v>` formula-caching, and MD-auditing engine (`python3 scripts/biws_style.py model.xlsx --recalc --audit --check-colors` or `--audit-only --check-colors` on exported Google Sheets `.xlsx` workbooks).
-- `scripts/biws_gsheets.py` - Google Sheets API v4 (`spreadsheets.batchUpdate` / `gspread`) styling, 8-decimal exact RGB converter (preventing `#00B050` -> `#00B04F` truncation on `.xlsx` export), `#gid` `ToC` builder, dual-axis `COMBO` Price-Volume chart generator, live `includeGridData` `Color_Code` & MD linter, and `.xlsx` -> Google Sheets cross-compiler (`python3 scripts/biws_gsheets.py --from-xlsx model.xlsx --check-colors --out-json payload.json`).
+- `SKILL.md` — Core agent skill specification covering dual surface routing (Excel `.xlsx` vs. Google Sheets Workspace agents & API v4), the **5-Phase End-to-End Construction & Closed-Loop MD QA Process**, BIWS RGB provenance rules, and platform-adapted 4-part accounting formats & `ToC` contracts.
+- `references/md_build_and_qa_playbook.md` — Practitioner playbook distilling the full multi-model build & red-pen QA methodology: why one-shot builds fail MD review, cross-tab fiscal column alignment, 2-pass Google Sheets orchestration, non-destructive LibreOffice `<v>` XML formula caching, domain tie-out assertion matrices (3-Statement/DCF, LBO, M&A/PPA), and the 8-point visual PDF page-inspection checklist.
+- `scripts/biws_style.py` — `openpyxl` Excel (`.xlsx`) styling, charting, non-destructive LibreOffice `<v>` formula-caching, MD-auditing (`--audit` / `--audit-only --check-colors`), and visual PDF + PNG contact-sheet QA renderer (`--render-qa`).
+- `scripts/biws_gsheets.py` — Google Sheets API v4 (`spreadsheets.batchUpdate` / `gspread`) styling, lossless 8-decimal ceiling RGB converter (preserving exact `#00B050` on `.xlsx` round-trips), `#gid` `ToC` builder, dual-axis `COMBO` Price-Volume chart generator, live `includeGridData` `Color_Code` & MD linter, and `.xlsx` -> Google Sheets cross-compiler.
 
-## Key Features
+## End-to-End Closed-Loop MD Process
 
-- **Dual Excel & Google Sheets Support:** Seamlessly handles OOXML vs. Google Sheets differences — stripping Excel-only `[$$-409]` LCID tags into native Google Sheets `"$"` 4-part accounting patterns, quoting `_(0.0" x"_)` multiples, translating `=_xlfn.SHEET(...)` and `#'Tab'!A1` links into `=ROW()-3` and `#gid=<sheetId>` tab hyperlinks, enforcing ISO `yyyy-mm-dd` dates for `mmm-yy` charts, and flagging both Excel external links and Google Sheets `=IMPORTRANGE(...)` / `=GOOGLEFINANCE(...)` feeds in BIWS Red `#FF0000`.
-- **Exact `BIWS-Macros.xlam` RGB Interoperability:** `#FFFF99` solid fill with `#B2B2B2` thin grey borders for editable driver cells, `#D9D9D9` grey schedule headers, `#002060` IB navy banners, `#0000FF` blue font for hardcoded constants (and text switches inside yellow boxes), `#00B050` green **strictly** for single-cell cross-sheet passthrough links, `#000000` black for same-sheet and calculated cross-sheet formulas, and `#FF0000` red for external links.
-- **Automated Managing Director (MD) Hygiene Linter (`audit_biws_model` & `audit_gsheets_model`):**
-  - Blocks formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`, `#ERROR!`), buried numeric constants inside formulas, and hardcoded blue values inside projected (`E`/`P`) columns.
-  - Detects **dead cross-sheet links** to empty cells or missing tabs and **forward period-header mismatches** (e.g., a `2026E` column inadvertently referencing a `2027E` cell due to off-by-one column alignment).
-  - Enforces **universal cross-platform formulas** (flagging `TABLE`, `LET`, `LAMBDA`, `XLOOKUP` in favor of universal Excel+Sheets algebra so 2D sensitivity matrices and exported `.xlsx` models open cleanly in every Excel version).
-  - Verifies **BIWS cell-provenance font colors** (`--check-colors`) across every input, formula, and cross-sheet link.
+1. **Blueprint & Fiscal Column Alignment**: Lock identical column letters per fiscal year across all tabs (including historical `"–"` placeholders on multi-year `Assumptions` grids), centralize 100% of drivers in `#FFFF99` yellow input boxes with a `CHOOSE`/`INDEX` scenario switch, and use live `TEXT(...)` formulas for dynamic labels/notes.
+2. **Surface-Specific Build**: Use `biws_style.py` helpers + `finalize_biws_workbook` for `.xlsx`, or a 2-pass build for complex 6+ tab Google Sheets (reusing `Sheet1` as `ToC`, using ISO `yyyy-mm-dd` dates for `mmm-yy` charts, and writing closed-form universal Excel+Sheets algebra without `TABLE`, `LET`, `LAMBDA`, or `XLOOKUP`).
+3. **Non-Destructive Evaluation, Linting & Tie-Outs**: Inject cached `<v>` values via `recalc_and_cache_values` (preserving `openpyxl` styles and `showGridLines=False`), or export Google Sheets to `.xlsx` + `.pdf`. Require **0 issues** on `--audit-only --check-colors` and assert mathematical tie-outs (`Assets == L&E`, `Sources == Uses`, `Sensitivity Center == Live Output`).
+4. **Visual PDF & Contact-Sheet Red-Pen Review**: Render every page to high-DPI PNGs + a composite contact sheet (`--render-qa`) and inspect visually for full-span `#002060` banners, zero clipped headers across stacked tables, top/total-only `$` signs, terminal-only `DOUBLE` underlines, zero exposed chart helper tables, and foreground `#002060` price lines over `#B4C6E7` right-axis volume bars.
+5. **Surgical Polish & Re-Verification**: Batch all visual/layout fixes into one surgical pass and re-verify `0` linter issues + clean rendered pages before delivery.
 
 ## Validated Reference Models
 
@@ -25,10 +24,11 @@ An AI agent skill and dual Python styling, auditing, and cross-compilation toolk
 
 ## Usage
 
-### Excel (`.xlsx`) CLI Post-Processor & Read-Only Google Sheets Export Auditor
+### Excel (`.xlsx`) Post-Processor, Export Auditor & Visual PDF/PNG QA Renderer
 ```bash
-python3 scripts/biws_style.py path/to/model.xlsx --recalc --audit --check-colors
-python3 scripts/biws_style.py path/to/gsheets_export.xlsx --audit-only --check-colors
+python3 scripts/biws_style.py path/to/model.xlsx --recalc --audit --check-colors --render-qa qa_pages/
+python3 scripts/biws_style.py path/to/gsheets_export.xlsx --audit-only --check-colors --render-qa qa_pages/
+python3 scripts/biws_style.py path/to/gsheets_export.pdf --render-qa qa_pages/
 python3 scripts/biws_style.py path/to/model.xlsx --print-mode
 ```
 
