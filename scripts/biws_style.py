@@ -53,11 +53,11 @@ BIWS_FORMATS: dict[str, str] = {
     "currency_int": '_([$$-409]* #,##0_);_([$$-409]* (#,##0);_([$$-409]* "-"_);_(@_)',
     "accounting_int": '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)',
     "currency_dec": '_([$$-409]* #,##0.00_);_([$$-409]* (#,##0.00);_([$$-409]* "-"??_);_(@_)',
-    "percent": '_(0.0%_);(0.0%);_("–"_);_(@_)',
+    "percent": '_(0.0%_);(0.0%);_("\u2013"_);_(@_)',
     "integer": '#,##0_);(#,##0);-_);@_)',
-    "multiple": '_(0.0 x_);(0.0 x);_("–"_);_(@_)',
+    "multiple": '_(0.0 x_);(0.0 x);_("\u2013"_);_(@_)',
     # Additional IB modeling companion formats
-    "percent_int": '_(0%_);(0%);_("–"_);_(@_)',
+    "percent_int": '_(0%_);(0%);_("\u2013"_);_(@_)',
     "bps": '#,##0" bps";(#,##0" bps");"-"',
     "date": "yyyy-mm-dd",
     "month_year": "mmm-yy",
@@ -73,7 +73,7 @@ _PURE_SHEET_LINK_RE = re.compile(
 )
 
 # External workbook reference pattern matching BIWS "*.xls*]*!*" or bracketed [Workbook]Sheet!Cell
-_EXTERNAL_LINK_RE = re.compile(r"^=.*(?:\.xls[a-zA-Z]*\]|\[.+\]).*!.*", re.IGNORECASE)
+_EXTERNAL_LINK_RE = re.compile(r"^=.*(?:\bIMPORTRANGE\s*\(|\bGOOGLEFINANCE\s*\(|\.xls[a-zA-Z]*\].*!|\[.+\].*!)", re.IGNORECASE)
 
 # Regex helpers for MD formula hygiene auditing
 _QUOTED_STR_RE = re.compile(r'"(?:""|[^"])*"')

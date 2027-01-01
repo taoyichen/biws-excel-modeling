@@ -1,88 +1,82 @@
 ---
 name: biws-excel-modeling
-description: Build and style investment banking (IB) Microsoft Excel (.xlsx) financial models using strict Breaking Into Wall Street (BIWS) formatting, macro-compatible color coding, 4-part custom number formats, dynamic Table of Contents, and institutional modeling conventions. Use whenever the user asks for a BIWS model, investment banking Excel model, Wall Street 3-statement model, DCF, LBO, M&A merger model, trading comps, transaction comps, sensitivity tables, or institutional IB formatting in .xlsx.
+description: Build and style investment banking (IB) financial models in BOTH Microsoft Excel (.xlsx) and Google Sheets using strict Breaking Into Wall Street (BIWS) formatting, cell-provenance color coding, 4-part custom accounting number formats, dynamic Table of Contents, and Managing Director (MD) modeling conventions. Use whenever the user asks for a BIWS model, investment banking spreadsheet, Wall Street 3-statement model, DCF, LBO, M&A merger model, trading comps, precedent transactions, sensitivity tables, or institutional IB formatting in either Excel (.xlsx) or Google Sheets.
 ---
-# BIWS Excel Modeling
+# BIWS Financial Modeling (Microsoft Excel & Google Sheets)
 
-Build institutional-grade investment banking Excel (`.xlsx`) models that strictly match Breaking Into Wall Street (BIWS) formatting standards, pass Managing Director (MD) model review, and remain 100% compatible with the desktop `BIWS-Macros.xlam` add-in (`Color_Code`, `Input_Box`, `Number_Format_Cycle`, `Print_Format`, `Price_Volume_Graph`, and `Insert_TOC`).
+Build institutional-grade investment banking financial models in **both Microsoft Excel (`.xlsx`) and Google Sheets** that strictly follow Breaking Into Wall Street (BIWS) formatting conventions, pass Managing Director (MD) model review, and maintain full round-trip compatibility with desktop `BIWS-Macros.xlam` (`Color_Code`, `Input_Box`, `Number_Format_Cycle`, `Print_Format`, `Price_Volume_Graph`, and `Insert_TOC`).
 
-## When to Use
+## Surface Routing: Excel (`.xlsx`) vs. Google Sheets
 
-- Creating or styling investment banking `.xlsx` workbooks: 3-statement models, DCF valuations, LBO models, M&A accretion/dilution models, comparable companies (trading comps), precedent transactions, debt/working-capital schedules, or pitchbook backup models.
-- Applying or auditing strict BIWS formatting, font color-coding, yellow input boxes, 4-part accounting number formats, or automated Table of Contents (`ToC`) sheets on new or existing `.xlsx` files.
+1. **Microsoft Excel (`.xlsx`)**: Use when the user asks for Excel, `.xlsx`, or a local workbook file. Build with `openpyxl` + `scripts/biws_style.py`, audit with `audit_biws_model(wb)`, and cache formula results non-destructively via `recalc_and_cache_values(out_path)`.
+2. **Google Sheets (Online Spreadsheet)**: Use when the user asks for Google Sheets, an online/Workspace spreadsheet, or converts an existing model to Google Sheets:
+   - **Native Workspace Agent Workflow (`drive:create_file` + `sheets_agent:call`)**: Load the platform's Google Sheets skill, create an empty spreadsheet (`mime_type="application/vnd.google-apps.spreadsheet"`, `text_content=""`), pass the full tab/formula architecture in `<your_specific_mission>` (reusing `Sheet1` as `ToC` so no blank default tab remains), and pass the explicit **BIWS Google Sheets Style Contract** below in `<explicit_user_style_overrides>`. Read back via `drive:read_file_content` to verify zero formula errors or missing tabs.
+   - **Programmatic Google Sheets API v4 / `gspread` Workflow (`scripts/biws_gsheets.py`)**: Import `scripts/biws_gsheets.py` to generate native `spreadsheets.batchUpdate` requests (`gsheets_init_sheet_requests`, `gsheets_input_box_request`, `gsheets_banner_or_header_request`, `gsheets_total_row_request`, `gsheets_column_chart_request`, `gsheets_price_volume_chart_request`), run BIWS `Color_Code` and MD audits against `spreadsheets.get(includeGridData=True)` payloads (`build_gsheets_color_code_requests`, `audit_gsheets_model`, `build_gsheets_toc_requests`), or cross-compile an audited `.xlsx` workbook directly into Google Sheets API v4 JSON payloads (`python3 scripts/biws_gsheets.py --from-xlsx model.xlsx --out-json payload.json`).
 
-## Bundled Helper Script (`scripts/biws_style.py`)
+## Bundled Helper Scripts
 
-Load `scripts/biws_style.py` via `get_skill_resources` (or import it directly from the skill directory) in your `openpyxl` build script instead of hand-writing repetitive styling boilerplate. You can also run `python3 biws_style.py <workbook.xlsx> --recalc --audit` as a final CLI pass.
+- **`scripts/biws_style.py` (Excel `.xlsx` Engine)**:
+  - `init_biws_sheet`, `style_input_box`, `set_number_format`, `style_section_banner`, `style_table_headers`, `style_ratio_row`, `style_total_row`, `autofit_columns`.
+  - `cagr_formula`, `error_wrap`, `flip_sign_formula`, `style_ib_column_chart`, `add_price_volume_chart`.
+  - `finalize_biws_workbook` (`apply_color_code` + `insert_toc` + `reset_workbook_views`), `audit_biws_model`, and `recalc_and_cache_values` (`python3 scripts/biws_style.py model.xlsx --recalc --audit`).
+- **`scripts/biws_gsheets.py` (Google Sheets API v4 & Cross-Compilation Engine)**:
+  - `hex_to_gsheets_rgb`, `GSHEETS_BIWS_FORMATS`, `excel_fmt_to_gsheets`, `excel_formula_to_gsheets`.
+  - `gsheets_init_sheet_requests`, `gsheets_input_box_request`, `gsheets_banner_or_header_request`, `gsheets_total_row_request`, `gsheets_column_chart_request`, `gsheets_price_volume_chart_request`, `build_gsheets_toc_requests`.
+  - `build_gsheets_color_code_requests`, `audit_gsheets_model`, and `xlsx_to_gsheets_payloads`.
 
-Key functions in `biws_style.py`:
+## Strict BIWS Formatting & Cross-Platform Adaptation Rules
 
-- `init_biws_sheet(ws, sheet_title, subtitle=None, show_gridlines=False, freeze_cell=None)` sets Column `A` as a 3-char margin spacer, writes the sheet title in `B2` (Calibri 14pt Bold), hides gridlines for presentation polish, and configures landscape single-page fit (`fitToWidth=1`, `fitToHeight=1`).
-- `style_input_box(cell, fmt=None, align="right", bold=False)` applies exact BIWS `Input_Box` styling (`#FFFF99` solid fill, `#B2B2B2` thin 4-sided borders, `#0000FF` blue font for constants or `#000000` black for formulas).
-- `set_number_format(cell, fmt_key)` applies byte-accurate BIWS `Number_Format_Cycle` format strings (`currency_int`, `accounting_int`, `currency_dec`, `percent`, `integer`, `multiple`, plus `percent_int`, `bps`, `date`, `month_year`, and `year`).
-- `style_section_banner(...)`, `style_table_headers(...)`, `style_ratio_row(...)`, `style_total_row(...)`, and `autofit_columns(...)` format schedules cleanly without overwriting colored header fills or non-numeric unit/note columns.
-- `cagr_formula(...)`, `error_wrap(...)`, `flip_sign_formula(...)`, `style_ib_column_chart(...)`, and `add_price_volume_chart(...)` emit portable native Excel formulas and institutional IB Navy/Slate charts (with proper left-price / right-volume dual axes and line-over-bar layering).
-- `finalize_biws_workbook(wb, build_toc=True, print_mode=False)` runs `apply_color_code(wb)`, generates/refreshes the dynamic front `ToC` tab (`insert_toc(wb)`), and executes `reset_workbook_views(wb)` (opens on `ToC`, ungroups tabs, resets cursor to `A1`, enforces `100%` zoom).
-- `audit_biws_model(wb)` and `recalc_and_cache_values(xlsx_path)` run MD-level formula/hardcode checks and inject headless LibreOffice formula caches without corrupting `openpyxl` styles.
+### 1. Exact RGB Palette & Cell-Provenance Color Coding (Identical Across Excel & Google Sheets)
 
-## Strict BIWS Formatting & Macro-Compatibility Rules
+BIWS desktop macros (`Ctrl+Shift+C` / `Ctrl+Shift+P`) check exact RGB equality (`RGB(255, 255, 255)` or `RGB(255, 255, 153)`), and Google Sheets API v4 maps those exact values to `0.0–1.0` float RGB channels (`hex_to_gsheets_rgb`):
 
-### 1. Exact RGB Palette & Background Gating
-
-BIWS desktop macros (`Ctrl+Shift+C` and `Ctrl+Shift+P`) check `cell.Interior.Color` by exact RGB integer equality (`RGB(255, 255, 255)` or `RGB(255, 255, 153)`). Off-shade yellows like `#FFF2CC` break desktop macro interoperability.
-
-- **Default Font**: `Calibri`, `11pt` for schedules (`12pt` on `ToC`, `14pt` bold for `B2` tab titles).
+- **Typography**: `Calibri`, `11pt` for schedules (`12pt` on `ToC`, `14pt` bold for `B2` sheet titles), gridlines hidden (`showGridLines=False` in Excel; `hideGridlines: true` in Google Sheets).
 - **Hardcoded Numeric Constants**: Blue font `#0000FF` (`RGB(0, 0, 255)`).
-- **Text / Dropdown Inputs Inside Yellow Input Boxes**: Blue font `#0000FF` when inside `#FFFF99` cells (for example, scenario switch `"Base Case"`), whereas text labels on white cells stay Black `#000000`.
-- **Same-Sheet Formulas & Cross-Sheet Calculations**: Black font `#000000` (`RGB(0, 0, 0)`), including any formula inside a `#FFFF99` input box.
-- **Pure Cross-Sheet Links**: Green font `#00B050` (`RGB(0, 176, 80)`) **only** when the formula is a direct single-cell passthrough reference (`=Assumptions!B5` or `='Income Statement'!$F$12`) containing no operators (`+`, `-`, `*`, `/`, `%`, `^`, `<`, `>`, `<=`, `>=`, `<>`, `&`) and no wrapping aggregation functions (`SUM`, `INDEX`, `IFERROR`). Cross-sheet calculations (`=Assumptions!B5*D4` or `=SUM(Rev!C5:C9)`) stay Black `#000000`.
-- **External Workbook Links**: Red font `#FF0000` (`RGB(255, 0, 0)`) for references pointing to external `.xls*` files.
-- **Assumption / Driver Input Boxes**: Solid yellow fill `#FFFF99` (`RGB(255, 255, 153)`) with continuous thin grey borders `#B2B2B2` (`RGB(178, 178, 178)`). Use `style_input_box` on standalone assumption blocks, scenario switches, WACC/terminal-growth boxes, sensitivity axis headers, and transaction driver cells; for dense historical actuals on financial statements, keep white backgrounds with `#0000FF` blue font so statements stay clean.
-- **Headers & Banners**: Schedule column headers use `#D9D9D9` (`RGB(217, 217, 217)`) bold black text with a thin black bottom border, or dark navy `#002060` with bold white text for primary statement headers. Because neither fill is white or `#FFFF99`, `apply_color_code` leaves header text colors untouched.
+- **Text / Dropdown Switches Inside Yellow Input Boxes**: Blue font `#0000FF` inside `#FFFF99` boxes (e.g., `"Base Case"`), while text labels on white cells stay Black `#000000`.
+- **Same-Sheet Formulas & Cross-Sheet Math**: Black font `#000000` (`RGB(0, 0, 0)`), including formulas inside `#FFFF99` boxes.
+- **Pure Single-Cell Cross-Sheet Links**: Green font `#00B050` (`RGB(0, 176, 80)`) **only** for direct single-cell passthrough references (`=Assumptions!C7` or `='Income Statement'!$F$12`) with **no** arithmetic/comparison operators (`+`, `-`, `*`, `/`, `%`, `^`, `<`, `>`, `<=`, `>=`, `<>`, `&`) and **no** wrapping functions (`SUM`, `INDEX`, `IFERROR`, `IMPORTRANGE`).
+- **External Workbook / Live Data Links**: Red font `#FF0000` (`RGB(255, 0, 0)`) for external Excel workbooks (`='[Data.xlsx]Tab'!B5`) **and** Google Sheets external/live data feeds (`=IMPORTRANGE(...)`, `=GOOGLEFINANCE(...)`).
+- **Editable Driver Input Boxes**: Solid yellow fill `#FFFF99` (`RGB(255, 255, 153)`) with thin 4-sided `#B2B2B2` (`RGB(178, 178, 178)`) grey borders (`SOLID` in Google Sheets). Keep dense historical statement rows on white backgrounds with `#0000FF` blue font.
+- **Headers & Section Banners**: `#D9D9D9` grey fill with bold black text and thin black bottom border for schedule headers, or `#002060` IB dark navy fill with bold white text for primary banners.
 
-### 2. Exact 4-Part Custom Number Formats & Accounting Underlines
+### 2. Platform-Specific 4-Part Number Formats & `ToC` Differences
 
-Use `BIWS_FORMATS` from `biws_style.py` so `Ctrl+Shift+1` (`Number_Format_Cycle`) recognizes each cell's format cycle index, negatives align in parentheses, and zeroes render as clean dashes:
+Never copy Excel-only `[$$-409]` LCID tags, `_xlfn.SHEET`, or `#'Tab'!A1` links verbatim into Google Sheets:
 
-- **Top Line & Subtotal/Total Lines (`currency_int`)**: Show currency `$` (`_([$$-409]* #,##0_);_([$$-409]* (#,##0);_([$$-409]* "-"_);_(@_)`) **only** on the first monetary row of a schedule (e.g., Revenue, Cash) and subtotal/total rows (e.g., Gross Profit, EBITDA, Operating Income, Net Income, Total Assets, UFCF, Enterprise Value).
-- **Interior Monetary Rows (`accounting_int`)**: Omit repeated `$` signs on interior rows (`_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)`).
-- **Per-Share Metrics & Share Prices (`currency_dec`)**: Show 2 decimals (`$#,##0.00` BIWS 4-part format) for Share Price, Implied Share Price, EPS, and DPS.
-- **Margins, Growth Rates, WACC, IRR (`percent`)**: Show 1 decimal (`0.0%` BIWS 4-part format), styled with `style_ratio_row(...)` (italicized, 1-level indent on row label) directly beneath the line item analyzed.
-- **Valuation & Leverage Multiples (`multiple`)**: Show 1 decimal with trailing space and `x` (`0.0 x` BIWS 4-part format) for `EV / Revenue`, `EV / EBITDA`, `P / E`, `MoIC`, and `Debt / EBITDA`.
-- **Double-Underline Discipline**: Reserve double bottom borders (`double_bottom=True` in `style_total_row`) strictly for the **terminal bottom line** of a schedule or valuation bridge. Never place active continuation rows directly underneath a double bottom border without at least one blank separator row.
+| Feature | Microsoft Excel (`.xlsx` / `biws_style.py`) | Google Sheets (`sheets_agent` / `biws_gsheets.py`) |
+| :--- | :--- | :--- |
+| **Top & Total Currency (`currency_int`)** | `_([$$-409]* #,##0_);_([$$-409]* (#,##0);_([$$-409]* "-"_);_(@_)` | `_("$"* #,##0_);_("$"* (#,##0);_("$"* "-"_);_(@_)` |
+| **Interior Dollar Rows (`accounting_int`)** | `_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)` | `_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)` |
+| **Per-Share / Price (`currency_dec`)** | `_([$$-409]* #,##0.00_);_([$$-409]* (#,##0.00);_([$$-409]* "-"??_);_(@_)` | `_("$"* #,##0.00_);_("$"* (#,##0.00);_("$"* "-"??_);_(@_)` |
+| **Percentages (`percent`)** | `_(0.0%_);(0.0%);_("–"_);_(@_)` | `_(0.0%_);(0.0%);_("–"_);_(@_)` |
+| **Multiples (`multiple`)** | `_(0.0 x_);(0.0 x);_("–"_);_(@_)` | `_(0.0" x"_);(0.0" x");_("–"_);_(@_)` |
+| **`ToC` Tab Number (`B5:B...`)** | `=_xlfn.SHEET(INDIRECT("'"&D5&"'!A1"))` | `=ROW()-3` (Google Sheets has no `SHEET()` function) |
+| **`ToC` Internal Link (`D5:D...`)** | `#'Executive Summary'!A1` | `#gid=<sheetId>` (`textFormat.link` or `=HYPERLINK("#gid=...", ...)`) |
+| **External Link (`#FF0000` Red)** | `='[Book.xlsx]Sheet1'!B5` | `=IMPORTRANGE("spreadsheet_id", "Sheet1!B5")` / `=GOOGLEFINANCE(...)` |
 
-### 3. `B2` Sheet Title & Front `ToC` Contract
+- **Currency `$` Placement**: Show `$` (`currency_int`) **only** on the top monetary row of a schedule and on subtotal/total rows; interior monetary rows use `accounting_int`.
+- **Double-Underline Discipline**: Reserve double bottom borders (`double` in Excel, `DOUBLE` in Google Sheets) strictly for the **terminal bottom line** of a schedule or valuation bridge, with at least one blank separator row before any memo rows below.
 
-1. Leave Column `A` narrow (`width = 3`) as a clean left margin spacer and start model titles, tables, and row labels in Column `B` (unless editing an uploaded template anchored in Column `A`).
-2. Place every worksheet's human-readable title and unit convention in `B2` (for example, `"Consolidated Income Statement ($ in Millions, except per-share data)"`) so `insert_toc(wb)` and desktop `Ctrl+Shift+Alt+T` automatically populate the `ToC` description column.
-3. Keep units uniform across linked tabs so cross-sheet formulas never require hidden `*1000` or `/1000` multipliers.
-4. Always run `finalize_biws_workbook(wb, build_toc=True)` right before saving multi-tab models so `"ToC"` sits at tab index `0` with dynamic sheet numbering (`=_xlfn.SHEET(INDIRECT("'"&D5&"'!A1"))`), `Sheet Name` from `B2`, and clickable hyperlinks at `B4:D4`.
+### 3. `B2` Sheet Title, Margin Spacer & Front `ToC` Contract
+
+1. Keep Column `A` narrow (`width = 3` in Excel; `28px` in Google Sheets) as a clean left margin and begin titles, headers, and row labels in Column `B`.
+2. Write every tab's descriptive title and unit convention in `B2` (Calibri 14pt Bold, e.g., `"Consolidated Income Statement ($ in Millions, except per-share data)"`) so `ToC` column `C` (`Sheet Name`) mirrors `B2` automatically.
+3. On Google Sheets builds via `sheets_agent:call`, always rename/reuse the default `Sheet1` tab for `ToC` so no orphan empty tab remains.
 
 ## Core Investment Banking Modeling Architecture & MD Sign-Off Rules
 
 1. **Tab Ordering (Left to Right)**:
-   - `ToC` -> `Executive Summary` (Valuation Summary, Multiples & Financial Snapshot) -> `Assumptions` (Global Controls, Scenario Switch `1 = Base, 2 = Upside, 3 = Downside` via `CHOOSE`/`INDEX`, Operating & Financing Drivers) -> `IS` -> `BS` -> `CFS` -> Supporting / Valuation Tabs (`DCF`, `LBO Summary`, `Operating & Debt`, `Trading Comps`, `Precedent Transactions`).
-
-2. **Time Axis Alignment & Side-by-Side Spacer Columns**:
-   - Keep identical column letters across `IS`, `BS`, `CFS`, and aligned driver grids (e.g., Historicals `2023A-2025A` in `C:E`, Projections `2026E-2030E` in `F:J`), separated by a thin vertical border between the last historical `A` column and first projected `E` column.
-   - Maintain a **single consistent formula structure left-to-right** across every projection row (`Flash_Fill_Right` discipline).
-   - **Mandatory Spacer Column Between Side-by-Side Tables**: Whenever two tables sit side-by-side (e.g., LBO/M&A `Sources of Funds` vs. `Uses of Funds`, or DCF `Gordon Growth Bridge` vs. `Exit Multiple Cross-Check`), leave a dedicated blank spacer column (`width = 3-4`) between them so right-aligned numbers on the left table never visually bleed into left-aligned labels on the right table.
-
+   - `ToC` -> `Executive Summary` -> `Assumptions` (Global Controls & Scenario Switch `1 = Base, 2 = Upside, 3 = Downside` via `CHOOSE`/`INDEX`) -> `IS` -> `BS` -> `CFS` -> Valuation / Supporting Tabs (`DCF`, `LBO Summary`, `Operating & Debt`, `Trading Comps`, `Precedent Transactions`).
+2. **Aligned Time Axis & Non-Colliding Side-by-Side Gutters**:
+   - Keep identical historical (`A`) and projected (`E`) column letters across `IS`, `BS`, `CFS`, and aligned driver grids, with a thin vertical divider between the last historical and first projected column and uniform left-to-right formulas across every row.
+   - Insert a dedicated blank spacer column (`width = 3–4` / `36px`) between side-by-side schedules (`Sources` vs. `Uses`, `DCF Bridge` vs. `Exit Cross-Check`). Never shrink a column to `width = 4` if a wider stacked table above or below uses that column for data (`###` trap); instead keep the gap column at its natural period width and merge wide card labels across adjacent columns.
 3. **Zero Buried Constants & Zero Blue Projections**:
-   - Never bury hardcoded driver numbers inside formulas (such as `=IS!F6*0.11`); place every operating, working-capital, tax, fee-amortization, or scheduled debt-repayment driver in a `#FFFF99` yellow input box on `Assumptions`.
-   - On financial statements (`IS`, `BS`, `CFS`) and returns summaries, `#0000FF` blue constants belong **only** in Historical Actual (`A`) columns. Projected (`E`/`P`) columns must contain 100% formulas (Black `#000000` or pure-link Green `#00B050`). Verify with `audit_biws_model(wb)`.
-
+   - Never bury magic constants inside formulas (`=IS!F6*0.11`); house every operating, working-capital, fee-amortization, tax, and debt-repayment driver in a `#FFFF99` yellow input box on `Assumptions`.
+   - Projected (`E`/`P`) columns on statements and returns tabs must be 100% formula-driven (`#000000` black or `#00B050` pure cross-sheet green). Verify with `audit_biws_model` (Excel) or `audit_gsheets_model` (Google Sheets).
 4. **DCF, 3-Statement & LBO Technical Rigor**:
-   - **Balance Sheet & Cash Flow Integrity**: Always include `Balance Check (Assets - L&E)` (`0.00` in every historical and projected period) and `=IF(ABS(Check)<0.01, "OK", "ERROR")`. Default to beginning-of-period debt interest (or include a `Circ Switch` defaulting to `0 = Beginning Debt`) so workbooks open error-free without requiring Excel iterative calculation.
-   - **DCF Mid-Year Convention & Cross-Check**: Include a `Mid-Year Convention Switch` (`1 = Mid-Year`, `0 = Year-End`) on `Assumptions` (`Discount Period = t - 0.5 * Switch`). With Mid-Year active, discount Gordon Growth Terminal Value by `(5 - 0.5 * Switch)` periods (`4.5` years on a 5-year DCF) while discounting Exit Multiple Terminal Value from full Year `5.0` period-end, and report both the Gordon Growth implied exit multiple and the Exit Multiple implied perpetual growth rate. Ensure the base-case center cell of the WACC vs. Terminal Growth sensitivity table ties identically to the DCF bridge implied share price.
-   - **LBO Sources & Uses, Fee Amortization & Cash Sweep**: Ensure `Total Sources = Total Uses`, amortize capitalized Debt Financing Fees non-cash over the debt tenor (deductible in `EBT`, added back non-cash in `Free Cash Flow Available for Debt Service`), guard mandatory amortization and optional cash sweep with `MIN(Beginning_Balance, ...)` so debt never goes negative, and label closing debt balances `"2025A / PF"` when historical P&L and pro forma close leverage share a base column.
-
-5. **Portable Native Formulas Only**:
-   - Never emit VBA add-in UDFs such as `=CAGR(...)` inside `.xlsx` cells (`#NAME?` without `.xlam`). Use `cagr_formula(...)` and `error_wrap(...)` from `biws_style.py`, and stick to universal Excel functions (`SUM`, `SUMIFS`, `INDEX`, `MATCH`, `CHOOSE`, `NPV`, `IRR`, `YEARFRAC`, `IFERROR`, `_xlfn.SHEET`).
-
-## Verification & MD Sign-Off Workflow
-
-1. Construct the workbook with `openpyxl` + `biws_style.py`, call `finalize_biws_workbook(wb, build_toc=True)`, run `assert not audit_biws_model(wb)` to catch any buried constants or blue projection cells, and save via `wb.save(out_path)`.
-2. Run `recalc_and_cache_values(out_path)` from `biws_style.py` to evaluate formulas via headless LibreOffice in a temporary copy and inject `<v>` formula caches **without** overwriting `openpyxl`'s `styles.xml` or resetting `showGridLines=False`.
-3. Load `openpyxl.load_workbook(out_path, data_only=True)` to confirm zero `#REF!`, `#NAME?`, `#VALUE!`, `#DIV/0!`, or non-zero Balance Sheet check cells, and inspect rendered PDF/PNG previews to confirm clean single-page tab scaling, proper chart axis titles/layering, and zero text collisions.
-- **Never shrink a spacer column that intersects a stacked table above or below (`###` trap).** Only force `width = 4` on a vertical gutter column if that column is completely empty across every stacked schedule on the sheet; when a wide time-series table sits below side-by-side summary cards, leave the blank gap column at its natural period width and merge wide card labels across adjacent columns (`G:I`) so year columns stay uniform.
+   - **Balance Sheet Integrity**: Include `Balance Check (Assets - L&E)` (`0.00` in every period) and `=IF(ABS(Check)<0.01, "OK", "ERROR")`, using non-circular beginning-debt interest (or a `Circ Switch` defaulting to `0 = Beginning Debt`).
+   - **DCF Mid-Year Switch & Valuation Cross-Checks**: Include a `Mid-Year Discounting Convention` switch (`1 = On, 0 = Off`), discount Gordon Growth Terminal Value by `(5 - 0.5 * Switch)` periods while discounting Exit Multiple Terminal Value from full Year `5.0`, report implied exit multiple and implied perpetual growth cross-checks, and verify the WACC/TGR sensitivity table center cell equals the DCF bridge share price.
+   - **LBO Fee Amortization & Cash Sweep**: Ensure `Total Sources = Total Uses`, amortize capitalized Debt Financing Fees non-cash over the debt tenor (deductible in `EBT`, added back in `FCF`), guard debt paydown with `MIN(Beginning_Debt, ...)`, and label combined historical P&L / closing debt base columns `"2025A / PF"`.
+   - **Dual-Axis Price-Volume & IB Column Charts**: Plot Volume (`#B4C6E7` columns) on the right secondary axis behind Share Price (`#002060` dark navy line) on the left primary axis with a bottom legend (`add_price_volume_chart` in Excel; `gsheets_price_volume_chart_request` `COMBO` chart in Google Sheets).
+5. **Cross-Platform Portable Formula Subset**:
+   - Use functions supported identically by **both** Excel and Google Sheets (`SUM`, `SUMIFS`, `INDEX`, `MATCH`, `CHOOSE`, `OFFSET`, `NPV`, `IRR`, `XIRR`, `XNPV`, `YEARFRAC`, `IFERROR`, `MIN`, `MAX`, `ABS`, `INDIRECT`) so models round-trip cleanly between Google Sheets and `.xlsx` without `#NAME?` errors.
