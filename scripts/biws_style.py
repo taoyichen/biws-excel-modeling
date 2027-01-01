@@ -4,7 +4,7 @@ Implements the exact formatting conventions, RGB palette, 4-part custom number f
 cell provenance color-coding, Table of Contents generator, portable CAGR/error formulas,
 dual-axis Price-Volume & institutional IB charts, MD workbook hygiene (A1 cursor reset,
 100% zoom, ToC active tab), non-destructive LibreOffice formula value caching, and
-MD-level formula/hardcode auditing.
+MD-level formula, cross-sheet link, period-alignment, and color-provenance auditing.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import zipfile
 import openpyxl
 from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.worksheet.views import Selection
 
 # Exact BIWS RGB hex codes (6-char uppercase RGB for openpyxl)
@@ -52,6 +52,8 @@ FONT_FAMILY = "Calibri"
 BIWS_FORMATS: dict[str, str] = {
     "currency_int": '_([$$-409]* #,##0_);_([$$-409]* (#,##0);_([$$-409]* "-"_);_(@_)',
     "accounting_int": '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)',
+    "currency_dec1": '_([$$-409]* #,##0.0_);_([$$-409]* (#,##0.0);_([$$-409]* "-"_);_(@_)',
+    "accounting_dec1": '_(* #,##0.0_);_(* (#,##0.0);_(* "-"_);_(@_)',
     "currency_dec": '_([$$-409]* #,##0.00_);_([$$-409]* (#,##0.00);_([$$-409]* "-"??_);_(@_)',
     "percent": '_(0.0%_);(0.0%);_("\u2013"_);_(@_)',
     "integer": '#,##0_);(#,##0);-_);@_)',
@@ -69,18 +71,30 @@ _BIWS_DISALLOWED_OPERATORS = ("*", "+", "-", "/", "%", "^", ">=", "<=", "<>", ">
 
 # Strict single-cell cross-sheet passthrough pattern: =Sheet1!A1 or ='Income Statement'!$B$12
 _PURE_SHEET_LINK_RE = re.compile(
-    r"^=(?:'(?:[^']|'')+'|[A-Za-z0-9_.\-]+)!\$?[A-Za-z]{1,3}\$?[1-9][0-9]*$"
+    r"^=(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?[1-9][0-9]*$"
 )
 
 # External workbook reference pattern matching BIWS "*.xls*]*!*" or bracketed [Workbook]Sheet!Cell
-_EXTERNAL_LINK_RE = re.compile(r"^=.*(?:\bIMPORTRANGE\s*\(|\bGOOGLEFINANCE\s*\(|\.xls[a-zA-Z]*\].*!|\[.+\].*!)", re.IGNORECASE)
+_EXTERNAL_LINK_RE = re.compile(
+    r"^=.*(?:\bIMPORTRANGE\s*\(|\bGOOGLEFINANCE\s*\(|\.xls[a-zA-Z]*\].*!|\[.+\].*!)",
+    re.IGNORECASE,
+)
 
 # Regex helpers for MD formula hygiene auditing
 _QUOTED_STR_RE = re.compile(r'"(?:""|[^"])*"')
-_SHEET_PREFIX_RE = re.compile(r"(?:'(?:[^']|'')+'|[A-Za-z0-9_.\-]+)!")
+_SHEET_PREFIX_RE = re.compile(r"(?:'(?:[^']|'')+'|(?<![A-Za-z0-9_$'])[A-Za-z_][A-Za-z0-9_.]*)!")
 _CELL_REF_RE = re.compile(r"\$?[A-Za-z]{1,3}\$?[1-9][0-9]*")
 _FUNC_NAME_RE = re.compile(r"\b(?:_xlfn\.)?[A-Za-z_][A-Za-z0-9_.]*\s*\(")
 _NUM_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+\.\d+|\d+)(?![A-Za-z0-9_])")
+_NON_PORTABLE_FUNC_RE = re.compile(
+    r"\b(?:LET|LAMBDA|MAKEARRAY|MAP|REDUCE|SCAN|BYROW|BYCOL|XLOOKUP|XMATCH|TABLE)\s*\(",
+    re.IGNORECASE,
+)
+_CROSS_SHEET_CELL_RE = re.compile(
+    r"(?:'((?:[^']|'')+)'|(?<![A-Za-z0-9_$'])([A-Za-z_][A-Za-z0-9_.]*))!(\$?[A-Za-z]{1,3})(\$?[1-9][0-9]*)(?!\s*:)"
+)
+_PERIOD_YEAR_RE = re.compile(r"^(?:FY)?(20\d{2})\s*(?:[AEP]|/\s*(?:PF|Close))?$", re.IGNORECASE)
+_ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#ERROR!")
 
 
 def _norm_rgb(color_obj) -> str | None:
@@ -98,6 +112,19 @@ def _norm_rgb(color_obj) -> str | None:
     return rgb if len(rgb) == 6 else None
 
 
+def _rgb_matches(actual_hex: str | None, expected_hex: str, tol: int = 1) -> bool:
+    """Compares two 6-char RGB hex strings with +/-tol channel tolerance for Google Sheets .xlsx exports."""
+    if actual_hex is None:
+        return expected_hex == COLOR_BLACK_FORMULA
+    if len(actual_hex) != 6 or len(expected_hex) != 6:
+        return False
+    return (
+        abs(int(actual_hex[0:2], 16) - int(expected_hex[0:2], 16)) <= tol
+        and abs(int(actual_hex[2:4], 16) - int(expected_hex[2:4], 16)) <= tol
+        and abs(int(actual_hex[4:6], 16) - int(expected_hex[4:6], 16)) <= tol
+    )
+
+
 def _classify_bg(cell) -> str:
     """Returns 'white', 'yellow', or 'other' matching BIWS Color_Code background rules."""
     fill = cell.fill
@@ -108,13 +135,15 @@ def _classify_bg(cell) -> str:
     fg = _norm_rgb(fill.start_color) or _norm_rgb(fill.fgColor)
     if fg in (None, FILL_WHITE):
         return "white"
-    if fg == FILL_INPUT_YELLOW:
+    if fg and _rgb_matches(fg, FILL_INPUT_YELLOW, tol=2):
         return "yellow"
+    if fg and _rgb_matches(fg, FILL_WHITE, tol=2):
+        return "white"
     return "other"
 
 
 def is_external_workbook_link(formula: str) -> bool:
-    """True when a formula links to an external Excel workbook."""
+    """True when a formula links to an external Excel workbook or Google Sheets external feed."""
     return bool(_EXTERNAL_LINK_RE.match(formula.strip()))
 
 
@@ -340,13 +369,7 @@ def style_total_row(
 
 
 def insert_toc(wb: openpyxl.Workbook) -> openpyxl.worksheet.worksheet.Worksheet:
-    """Creates or refreshes the front 'ToC' tab matching BIWS Insert_TOC (Ctrl+Shift+Alt+T).
-
-    - Places 'ToC' at index 0, base font Calibri 12pt, gridlines hidden.
-    - B2 = 'Table of Contents' (14pt Bold); B4:D4 = ['#', 'Sheet Name', 'Link to Sheet'] (#D9D9D9 fill).
-    - Reads each visible sheet's B2 title, creates internal hyperlink #'Sheet'!A1,
-      and writes =_xlfn.SHEET(INDIRECT("'"&D5&"'!A1")) so tab reorders update dynamically.
-    """
+    """Creates or refreshes the front 'ToC' tab matching BIWS Insert_TOC (Ctrl+Shift+Alt+T)."""
     toc_name = "ToC"
     if toc_name in wb.sheetnames:
         toc_ws = wb[toc_name]
@@ -421,11 +444,7 @@ def cagr_formula(
     periods: int | float | str | None = None,
     wrap_iferror: bool = True,
 ) -> str:
-    """Returns a portable native Excel CAGR formula (avoiding #NAME? from add-in UDFs).
-
-    Uses YEARFRAC(start_date, end_date, 1) (Actual/Actual) when date cells are supplied,
-    matching BIWS Custom_Functions.calculateCAGR, or integer period count otherwise.
-    """
+    """Returns a portable native Excel CAGR formula (avoiding #NAME? from add-in UDFs)."""
     if start_date_cell and end_date_cell:
         exponent = f"1/YEARFRAC({start_date_cell},{end_date_cell},1)"
     elif periods is not None:
@@ -479,14 +498,7 @@ def add_price_volume_chart(
     end_row: int,
     title: str = "Share Price & Trading Volume",
 ) -> None:
-    """Adds a dual-axis Share Price (left axis, front line) & Volume (right axis, background bars) chart.
-
-    Matches BIWS Price_Volume_Graph while ensuring:
-    1. Volume columns (#B4C6E7, gapWidth=0) render behind the Share Price line (#002060).
-    2. Primary valAx[0] is Share Price ($) on the left ('l'); secondary valAx[1] is Volume (Millions)
-       crossing at X-max on the right ('r'), with bottom category X-axis ('b').
-    3. Bottom legend maximizes plot width so 12-month category labels stay on a single line.
-    """
+    """Adds a dual-axis Share Price (left axis, front line) & Volume (right axis, background bars) chart."""
     vol_chart = BarChart()
     vol_chart.type = "col"
     vol_chart.title = title
@@ -536,7 +548,6 @@ def add_price_volume_chart(
         line_chart.series[0].graphicalProperties.line.width = 28575
 
     vol_chart += line_chart
-    # Force primary valAx[0] = Share Price (left) and secondary valAx[1] = Volume (right) while keeping barChart behind lineChart
     vol_chart.plot_area.catAx = line_chart.x_axis
     vol_chart.plot_area.valAx = line_chart.y_axis
     vol_chart.plot_area.valAx = vol_chart.y_axis
@@ -608,18 +619,47 @@ def finalize_biws_workbook(
     reset_workbook_views(wb, zoom_scale=100)
 
 
-def audit_biws_model(wb: openpyxl.Workbook) -> list[str]:
-    """Runs MD-level institutional IB hygiene checks across a workbook.
+def audit_biws_model(
+    wb: openpyxl.Workbook,
+    check_colors: bool = False,
+    wb_values: openpyxl.Workbook | None = None,
+) -> list[str]:
+    """Runs MD-level institutional IB hygiene checks across an openpyxl Workbook.
 
     Flags:
     1. Missing B2 title on any visible tab.
-    2. Buried magic numbers inside formulas (e.g. =IS!F6*0.11 instead of linking Assumptions).
-       Allows standard structural constants (0, 1, 0.5, 2..12, 100, 360, 365, and 0.01 check tolerances).
-    3. Hardcoded blue numeric inputs inside projected columns (headers ending in 'E' or 'P') on
-       financial statement or returns tabs (excludes yellow #FFFF99 sensitivity headers/drivers).
+    2. Formula evaluation errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #ERROR!) and
+       non-universal functions (LET, LAMBDA, XLOOKUP, TABLE) that break cross-version round-trips.
+    3. Buried magic numbers inside formulas and hardcoded blue values inside projected ('E'/'P') columns.
+    4. Dead cross-sheet links referencing non-existent tabs or empty cells (catching off-by-one shifts).
+    5. Forward cross-sheet period-header mismatches (e.g. a 2026E cell linking forward to a 2027E column).
+    6. Optional BIWS cell-provenance color-code verification (check_colors=True, tolerating +/-1 RGB
+       channel quantization from Google Sheets .xlsx exports).
     """
     allowed_literals = {"0", "1", "0.5", "0.01", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "100", "360", "365"}
     findings: list[str] = []
+
+    visible_map = {ws.title: ws for ws in wb.worksheets if ws.sheet_state == "visible"}
+    cell_period_year: dict[tuple[str, int, int], int] = {}
+
+    for title, ws in visible_map.items():
+        active_years: dict[int, int] = {}
+        for row in ws.iter_rows():
+            header_years: dict[int, int] = {}
+            header_count = 0
+            for c in row:
+                if c.value not in (None, "") and _classify_bg(c) == "other":
+                    header_count += 1
+                    sval = str(c.value).strip() if not str(c.value).startswith("=") else ""
+                    m_yr = _PERIOD_YEAR_RE.match(sval)
+                    if m_yr:
+                        header_years[c.column] = int(m_yr.group(1))
+            if header_count >= 2:
+                active_years = header_years
+                continue
+            r_idx = row[0].row if row else 0
+            for col_i, yr in active_years.items():
+                cell_period_year[(title, r_idx, col_i)] = yr
 
     for ws in wb.worksheets:
         if ws.sheet_state != "visible":
@@ -629,7 +669,7 @@ def audit_biws_model(wb: openpyxl.Workbook) -> list[str]:
         if ws.title == "ToC":
             continue
 
-        # Dynamically scope projection columns per stacked table header row (headers like '2026E', 'FY27P')
+        ws_val = wb_values[ws.title] if (wb_values and ws.title in wb_values.sheetnames) else None
         proj_cols: set[int] = set()
         check_proj = "assump" not in ws.title.lower()
 
@@ -651,12 +691,55 @@ def audit_biws_model(wb: openpyxl.Workbook) -> list[str]:
                 val = cell.value
                 if val is None or val == "":
                     continue
+                if ws_val is not None:
+                    cval = ws_val.cell(cell.row, cell.column).value
+                    if isinstance(cval, str) and any(tok in cval for tok in _ERROR_TOKENS):
+                        findings.append(
+                            f"[{ws.title}!{cell.coordinate}] Evaluated formula error {cval!r} (formula={val!r})."
+                        )
+                elif isinstance(val, str) and any(tok in val for tok in _ERROR_TOKENS):
+                    findings.append(f"[{ws.title}!{cell.coordinate}] Error literal/reference in {val!r}.")
+
                 bg = _classify_bg(cell)
                 is_formula = (cell.data_type == "f") or (isinstance(val, str) and val.startswith("="))
 
                 if is_formula:
-                    expr = _QUOTED_STR_RE.sub("", str(val)[1:])
-                    expr = _SHEET_PREFIX_RE.sub("", expr)
+                    f_str = str(val)
+                    unquoted_full = _QUOTED_STR_RE.sub("", f_str[1:] if f_str.startswith("=") else f_str)
+                    m_np = _NON_PORTABLE_FUNC_RE.search(unquoted_full)
+                    if m_np:
+                        findings.append(
+                            f"[{ws.title}!{cell.coordinate}] Non-universal function '{m_np.group(0).rstrip('(').strip()}' in {f_str!r}; use portable Excel+Sheets algebra."
+                        )
+
+                    src_yr = cell_period_year.get((ws.title, cell.row, cell.column))
+                    for m_ref in _CROSS_SHEET_CELL_RE.finditer(unquoted_full):
+                        raw_sheet = (m_ref.group(1) or m_ref.group(2)).replace("''", "'")
+                        raw_col = m_ref.group(3)
+                        raw_row = m_ref.group(4)
+                        t_col_let = raw_col.lstrip("$").upper()
+                        t_col = column_index_from_string(t_col_let)
+                        t_row = int(raw_row.lstrip("$"))
+                        t_coord = f"{t_col_let}{t_row}"
+                        if raw_sheet not in visible_map:
+                            if not is_external_workbook_link(f_str):
+                                findings.append(
+                                    f"[{ws.title}!{cell.coordinate}] Cross-sheet reference to missing tab '{raw_sheet}!{t_coord}' in {f_str!r}."
+                                )
+                        else:
+                            t_val = visible_map[raw_sheet].cell(t_row, t_col).value
+                            if t_val is None or t_val == "":
+                                findings.append(
+                                    f"[{ws.title}!{cell.coordinate}] Dead cross-sheet link to empty cell '{raw_sheet}!{t_coord}' in {f_str!r}."
+                                )
+                            elif src_yr is not None and not raw_col.startswith("$"):
+                                tgt_yr = cell_period_year.get((raw_sheet, t_row, t_col))
+                                if tgt_yr is not None and tgt_yr > src_yr:
+                                    findings.append(
+                                        f"[{ws.title}!{cell.coordinate}] Cross-sheet period mismatch ({src_yr} column links forward to {tgt_yr} cell '{raw_sheet}!{t_coord}')."
+                                    )
+
+                    expr = _SHEET_PREFIX_RE.sub("", unquoted_full)
                     expr = _CELL_REF_RE.sub("", expr)
                     expr = _FUNC_NAME_RE.sub("(", expr)
                     for lit in _NUM_LITERAL_RE.findall(expr):
@@ -664,15 +747,30 @@ def audit_biws_model(wb: openpyxl.Workbook) -> list[str]:
                             findings.append(
                                 f"[{ws.title}!{cell.coordinate}] Buried numeric constant '{lit}' in formula {val!r}; move driver to Assumptions."
                             )
-                elif (
-                    isinstance(val, (int, float))
-                    and not isinstance(val, bool)
-                    and cell.column in proj_cols
-                    and bg == "white"
-                ):
-                    findings.append(
-                        f"[{ws.title}!{cell.coordinate}] Hardcoded constant {val!r} in projected column; drive from Assumptions or formula."
-                    )
+
+                    if check_colors and bg in ("white", "yellow") and cell.hyperlink is None:
+                        fg_hex = _norm_rgb(cell.font.color) if cell.font and cell.font.color else None
+                        if is_external_workbook_link(f_str):
+                            exp_hex = COLOR_RED_EXTERNAL
+                        elif is_pure_cross_sheet_link(f_str):
+                            exp_hex = COLOR_GREEN_LINK
+                        else:
+                            exp_hex = COLOR_BLACK_FORMULA
+                        if not _rgb_matches(fg_hex, exp_hex, tol=1):
+                            findings.append(
+                                f"[{ws.title}!{cell.coordinate}] Provenance color mismatch on {f_str!r}: expected #{exp_hex}, got #{fg_hex or '000000'}."
+                            )
+                elif isinstance(val, (int, float, date, datetime)) and not isinstance(val, bool):
+                    if isinstance(val, (int, float)) and cell.column in proj_cols and bg == "white":
+                        findings.append(
+                            f"[{ws.title}!{cell.coordinate}] Hardcoded constant {val!r} in projected column; drive from Assumptions or formula."
+                        )
+                    if check_colors and bg in ("white", "yellow") and cell.hyperlink is None:
+                        fg_hex = _norm_rgb(cell.font.color) if cell.font and cell.font.color else None
+                        if not _rgb_matches(fg_hex, COLOR_BLUE_INPUT, tol=1):
+                            findings.append(
+                                f"[{ws.title}!{cell.coordinate}] Hardcoded input {val!r} must be BIWS Blue #{COLOR_BLUE_INPUT}, got #{fg_hex or '000000'}."
+                            )
     return findings
 
 
@@ -774,12 +872,24 @@ def _cli() -> None:
     parser.add_argument("--print-mode", action="store_true", help="Apply Print_Format (all black fonts, no gridlines).")
     parser.add_argument("--recalc", action="store_true", help="Cache formula values via headless LibreOffice without overwriting openpyxl styles.")
     parser.add_argument("--audit", action="store_true", help="Run MD-level IB hygiene audit and fail on violations.")
+    parser.add_argument("--audit-only", action="store_true", help="Audit an existing .xlsx (such as a Google Sheets export) without modifying it.")
+    parser.add_argument("--check-colors", action="store_true", help="Verify cell-provenance font colors (#0000FF/#00B050/#000000/#FF0000) during audit.")
     args = parser.parse_args()
 
-    wb = openpyxl.load_workbook(args.xlsx_path)
+    wb = openpyxl.load_workbook(args.xlsx_path, data_only=False)
+    if args.audit_only:
+        wb_v = openpyxl.load_workbook(args.xlsx_path, data_only=True)
+        issues = audit_biws_model(wb, check_colors=args.check_colors, wb_values=wb_v)
+        if issues:
+            for item in issues:
+                print(f"MD AUDIT ISSUE: {item}")
+            raise SystemExit(1)
+        print(f"Passed read-only BIWS MD audit on {args.xlsx_path} (0 issues).")
+        return
+
     finalize_biws_workbook(wb, build_toc=not args.no_toc, print_mode=args.print_mode)
     if args.audit:
-        issues = audit_biws_model(wb)
+        issues = audit_biws_model(wb, check_colors=args.check_colors)
         if issues:
             for item in issues:
                 print(f"MD AUDIT ISSUE: {item}")

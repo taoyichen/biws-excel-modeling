@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -40,6 +41,8 @@ FONT_FAMILY = "Calibri"
 GSHEETS_BIWS_FORMATS: dict[str, tuple[str, str]] = {
     "currency_int": ("NUMBER", '_("$"* #,##0_);_("$"* (#,##0);_("$"* "-"_);_(@_)'),
     "accounting_int": ("NUMBER", '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)'),
+    "currency_dec1": ("NUMBER", '_("$"* #,##0.0_);_("$"* (#,##0.0);_("$"* "-"_);_(@_)'),
+    "accounting_dec1": ("NUMBER", '_(* #,##0.0_);_(* (#,##0.0);_(* "-"_);_(@_)'),
     "currency_dec": ("NUMBER", '_("$"* #,##0.00_);_("$"* (#,##0.00);_("$"* "-"??_);_(@_)'),
     "percent": ("NUMBER", '_(0.0%_);(0.0%);_("\u2013"_);_(@_)'),
     "integer": ("NUMBER", '#,##0_);(#,##0);-_);@_)'),
@@ -54,7 +57,7 @@ GSHEETS_BIWS_FORMATS: dict[str, tuple[str, str]] = {
 _BIWS_DISALLOWED_OPERATORS = ("*", "+", "-", "/", "%", "^", ">=", "<=", "<>", ">", "<", "&")
 
 _PURE_SHEET_LINK_RE = re.compile(
-    r"^=(?:'(?:[^']|'')+'|[A-Za-z0-9_.\-]+)!\$?[A-Za-z]{1,3}\$?[1-9][0-9]*$"
+    r"^=(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?[1-9][0-9]*$"
 )
 
 _GSHEETS_EXTERNAL_RE = re.compile(
@@ -63,24 +66,35 @@ _GSHEETS_EXTERNAL_RE = re.compile(
 )
 
 _QUOTED_STR_RE = re.compile(r'"(?:""|[^"])*"')
-_SHEET_PREFIX_RE = re.compile(r"(?:'(?:[^']|'')+'|[A-Za-z0-9_.\-]+)!")
+_SHEET_PREFIX_RE = re.compile(r"(?:'(?:[^']|'')+'|(?<![A-Za-z0-9_$'])[A-Za-z_][A-Za-z0-9_.]*)!")
 _CELL_REF_RE = re.compile(r"\$?[A-Za-z]{1,3}\$?[1-9][0-9]*")
 _FUNC_NAME_RE = re.compile(r"\b(?:_xlfn\.)?[A-Za-z_][A-Za-z0-9_.]*\s*\(")
 _NUM_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+\.\d+|\d+)(?![A-Za-z0-9_])")
 _XLFN_SHEET_TOC_RE = re.compile(r"^=_xlfn\.SHEET\(INDIRECT\(.*\)\)$", re.IGNORECASE)
+_NON_PORTABLE_FUNC_RE = re.compile(r"\b(?:LET|LAMBDA|MAKEARRAY|MAP|REDUCE|SCAN|BYROW|BYCOL|XLOOKUP|XMATCH|TABLE)\s*\(", re.IGNORECASE)
+_CROSS_SHEET_CELL_RE = re.compile(
+    r"(?:'((?:[^']|'')+)'|(?<![A-Za-z0-9_$'])([A-Za-z_][A-Za-z0-9_.]*))!(\$?[A-Za-z]{1,3})(\$?[1-9][0-9]*)(?!\s*:)"
+)
+_PERIOD_YEAR_RE = re.compile(r"^(?:FY)?(20\d{2})\s*(?:[AEP]|/\s*(?:PF|Close))?$", re.IGNORECASE)
+_ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#ERROR!")
 
 
 def hex_to_gsheets_rgb(rgb_hex: str) -> dict[str, float]:
-    """Converts a 6-char hex string ('FFFF99') to a Google Sheets API v4 Color dict (0.0..1.0 floats)."""
+    """Converts a 6-char hex string ('00B050') to a Google Sheets API v4 Color dict (0.0..1.0 floats).
+
+    Uses 8-decimal precision (e.g. 80 / 255 -> 0.3137255 instead of 6-decimal 0.313725) so
+    Google Sheets .xlsx export does not truncate int(0.313725 * 255) = 79 (0x4F -> #00B04F),
+    preserving exact RGB equality with desktop BIWS-Macros.xlam.
+    """
     clean = rgb_hex.strip().lstrip("#").upper()
     if len(clean) == 8:
         clean = clean[2:]
     if len(clean) != 6:
         raise ValueError(f"Expected 6-char RGB hex, got {rgb_hex!r}")
     return {
-        "red": round(int(clean[0:2], 16) / 255.0, 6),
-        "green": round(int(clean[2:4], 16) / 255.0, 6),
-        "blue": round(int(clean[4:6], 16) / 255.0, 6),
+        "red": math.ceil((int(clean[0:2], 16) / 255.0) * 1e8) / 1e8,
+        "green": math.ceil((int(clean[2:4], 16) / 255.0) * 1e8) / 1e8,
+        "blue": math.ceil((int(clean[4:6], 16) / 255.0) * 1e8) / 1e8,
     }
 
 
@@ -96,6 +110,23 @@ def gsheets_rgb_to_hex(color_dict: dict[str, Any] | None) -> str | None:
     g = round(float(color_dict.get("green", 0.0)) * 255)
     b = round(float(color_dict.get("blue", 0.0)) * 255)
     return f"{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
+
+
+def _rgb_matches(actual_hex: str | None, expected_hex: str, tol: int = 1) -> bool:
+    """Compares two 6-char RGB hex strings with +/-tol channel tolerance for float quantization."""
+    if actual_hex is None:
+        return expected_hex == COLOR_BLACK_FORMULA
+    a = actual_hex.lstrip("#").upper()
+    e = expected_hex.lstrip("#").upper()
+    if len(a) == 8:
+        a = a[2:]
+    if len(a) != 6 or len(e) != 6:
+        return False
+    return (
+        abs(int(a[0:2], 16) - int(e[0:2], 16)) <= tol
+        and abs(int(a[2:4], 16) - int(e[2:4], 16)) <= tol
+        and abs(int(a[4:6], 16) - int(e[4:6], 16)) <= tol
+    )
 
 
 def classify_gsheets_bg(bg_color: dict[str, Any] | None) -> str:
@@ -516,7 +547,6 @@ def build_gsheets_toc_requests(
     """
     reqs = gsheets_init_sheet_requests(toc_sheet_id, hide_gridlines=True, col_a_px=28)
 
-    # Write B2 Title ('Table of Contents') and B4:D4 headers
     header_rows = [
         {
             "values": [
@@ -739,10 +769,53 @@ def build_gsheets_color_code_requests(
     return requests
 
 
-def audit_gsheets_model(spreadsheet_json: dict[str, Any]) -> list[str]:
-    """Runs MD-level institutional IB hygiene checks across a Google Sheets includeGridData JSON payload."""
+def _col_letter_to_idx(col_let: str) -> int:
+    idx = 0
+    for ch in col_let.lstrip("$").upper():
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx
+
+
+def _col_idx_to_letter(col_idx: int) -> str:
+    res = []
+    while col_idx > 0:
+        col_idx, rem = divmod(col_idx - 1, 26)
+        res.append(chr(65 + rem))
+    return "".join(reversed(res))
+
+
+def _cell_has_content(cell: dict[str, Any] | None) -> bool:
+    if not cell:
+        return False
+    uev = cell.get("userEnteredValue") or {}
+    if "numberValue" in uev or "boolValue" in uev or "formulaValue" in uev:
+        return True
+    sval = uev.get("stringValue")
+    return bool(sval is not None and sval != "")
+
+
+def audit_gsheets_model(
+    spreadsheet_json: dict[str, Any],
+    check_colors: bool = False,
+) -> list[str]:
+    """Runs MD-level institutional IB hygiene checks across a Google Sheets includeGridData JSON payload.
+
+    Flags:
+    1. Missing B2 title on any visible tab.
+    2. Formula evaluation errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #ERROR!) and Excel-only
+       or non-universal functions (_xlfn., TABLE, LET, LAMBDA, XLOOKUP) that break Excel round-trips.
+    3. Buried magic numbers inside formulas and hardcoded blue values inside projected ('E'/'P') columns.
+    4. Dead cross-sheet links referencing non-existent tabs or empty cells (catching off-by-one column shifts).
+    5. Forward cross-sheet period-header mismatches (e.g. a 2026E cell linking forward to a 2027E column).
+    6. Optional BIWS cell-provenance color-code verification (check_colors=True).
+    """
     allowed_literals = {"0", "1", "0.5", "0.01", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "100", "360", "365"}
     findings: list[str] = []
+
+    # First pass: index all visible sheet grids and per-(row, col) active period year headers
+    all_sheets: dict[str, dict[tuple[int, int], dict[str, Any]]] = {}
+    sheet_bounds: dict[str, tuple[int, int]] = {}
+    cell_period_year: dict[tuple[str, int, int], int] = {}
 
     for sheet in spreadsheet_json.get("sheets", []):
         props = sheet.get("properties", {})
@@ -760,7 +833,35 @@ def audit_gsheets_model(spreadsheet_json: dict[str, Any]) -> list[str]:
                     sheet_rows[(rr, cc)] = cell
                     max_r = max(max_r, rr)
                     max_c = max(max_c, cc)
+        all_sheets[title] = sheet_rows
+        sheet_bounds[title] = (max_r, max_c)
 
+        active_years: dict[int, int] = {}
+        for r in range(1, max_r + 1):
+            header_years: dict[int, int] = {}
+            header_count = 0
+            for c in range(1, max_c + 1):
+                cell = sheet_rows.get((r, c)) or {}
+                uev = cell.get("userEnteredValue") or {}
+                eff = cell.get("effectiveFormat") or cell.get("userEnteredFormat") or {}
+                sval = uev.get("stringValue")
+                if sval is None and "numberValue" in uev and float(uev["numberValue"]).is_integer():
+                    sval = str(int(uev["numberValue"]))
+                if (sval or uev.get("formulaValue")) and classify_gsheets_bg(eff.get("backgroundColor")) == "other":
+                    header_count += 1
+                    if isinstance(sval, str):
+                        m_yr = _PERIOD_YEAR_RE.match(sval.strip())
+                        if m_yr:
+                            header_years[c] = int(m_yr.group(1))
+            if header_count >= 2:
+                active_years = header_years
+                continue
+            for c, yr in active_years.items():
+                cell_period_year[(title, r, c)] = yr
+
+    # Second pass: run MD checks across every visible sheet
+    for title, sheet_rows in all_sheets.items():
+        max_r, max_c = sheet_bounds[title]
         b2 = (sheet_rows.get((2, 2)) or {}).get("userEnteredValue") or {}
         if not (b2.get("stringValue") or b2.get("formulaValue")):
             findings.append(f"[{title}!B2] Missing mandatory BIWS B2 sheet title.")
@@ -799,12 +900,52 @@ def audit_gsheets_model(spreadsheet_json: dict[str, Any]) -> list[str]:
                 col_let = _col_idx_to_letter(c)
                 coord = f"{col_let}{r}"
 
+                # Check cached effectiveValue / formattedValue errors
+                eff_val = cell.get("effectiveValue") or {}
+                fmt_val = str(cell.get("formattedValue") or "")
+                if "errorValue" in eff_val or any(tok in fmt_val for tok in _ERROR_TOKENS):
+                    err_msg = (eff_val.get("errorValue") or {}).get("type") or fmt_val
+                    findings.append(f"[{title}!{coord}] Formula error {err_msg!r} detected.")
+
                 if "formulaValue" in uev:
                     f_str = str(uev["formulaValue"])
                     if "_xlfn." in f_str:
                         findings.append(f"[{title}!{coord}] Excel-only '_xlfn.' prefix in Google Sheets formula {f_str!r}.")
-                    expr = _QUOTED_STR_RE.sub("", f_str[1:] if f_str.startswith("=") else f_str)
-                    expr = _SHEET_PREFIX_RE.sub("", expr)
+
+                    unquoted_full = _QUOTED_STR_RE.sub("", f_str[1:] if f_str.startswith("=") else f_str)
+                    m_np = _NON_PORTABLE_FUNC_RE.search(unquoted_full)
+                    if m_np:
+                        findings.append(
+                            f"[{title}!{coord}] Non-universal function '{m_np.group(0).rstrip('(').strip()}' in {f_str!r}; use portable Excel+Sheets algebra."
+                        )
+
+                    # Cross-sheet dead-link & forward period-header mismatch checks
+                    src_yr = cell_period_year.get((title, r, c))
+                    for m_ref in _CROSS_SHEET_CELL_RE.finditer(unquoted_full):
+                        raw_sheet = (m_ref.group(1) or m_ref.group(2)).replace("''", "'")
+                        raw_col = m_ref.group(3)
+                        raw_row = m_ref.group(4)
+                        t_col = _col_letter_to_idx(raw_col)
+                        t_row = int(raw_row.lstrip("$"))
+                        t_coord = f"{raw_col.lstrip('$').upper()}{t_row}"
+                        if raw_sheet not in all_sheets:
+                            findings.append(
+                                f"[{title}!{coord}] Cross-sheet reference to missing tab '{raw_sheet}!{t_coord}' in {f_str!r}."
+                            )
+                        else:
+                            t_cell = all_sheets[raw_sheet].get((t_row, t_col))
+                            if not _cell_has_content(t_cell):
+                                findings.append(
+                                    f"[{title}!{coord}] Dead cross-sheet link to empty cell '{raw_sheet}!{t_coord}' in {f_str!r}."
+                                )
+                            elif src_yr is not None and not raw_col.startswith("$"):
+                                tgt_yr = cell_period_year.get((raw_sheet, t_row, t_col))
+                                if tgt_yr is not None and tgt_yr > src_yr:
+                                    findings.append(
+                                        f"[{title}!{coord}] Cross-sheet period mismatch ({src_yr} column links forward to {tgt_yr} cell '{raw_sheet}!{t_coord}')."
+                                    )
+
+                    expr = _SHEET_PREFIX_RE.sub("", unquoted_full)
                     expr = _CELL_REF_RE.sub("", expr)
                     expr = _FUNC_NAME_RE.sub("(", expr)
                     for lit in _NUM_LITERAL_RE.findall(expr):
@@ -812,19 +953,34 @@ def audit_gsheets_model(spreadsheet_json: dict[str, Any]) -> list[str]:
                             findings.append(
                                 f"[{title}!{coord}] Buried numeric constant '{lit}' in formula {f_str!r}; move driver to Assumptions."
                             )
-                elif "numberValue" in uev and c in proj_cols and bg == "white":
-                    findings.append(
-                        f"[{title}!{coord}] Hardcoded constant {uev['numberValue']!r} in projected column; drive from Assumptions or formula."
-                    )
+
+                    if check_colors and bg in ("white", "yellow"):
+                        tf = eff.get("textFormat") or {}
+                        if not (tf.get("link") or cell.get("hyperlink")):
+                            fg_hex = gsheets_rgb_to_hex(tf.get("foregroundColor"))
+                            if is_external_gsheets_link(f_str):
+                                exp_hex = COLOR_RED_EXTERNAL
+                            elif is_pure_cross_sheet_link(f_str):
+                                exp_hex = COLOR_GREEN_LINK
+                            else:
+                                exp_hex = COLOR_BLACK_FORMULA
+                            if not _rgb_matches(fg_hex, exp_hex, tol=1):
+                                findings.append(
+                                    f"[{title}!{coord}] Provenance color mismatch on {f_str!r}: expected #{exp_hex}, got #{fg_hex or '000000'}."
+                                )
+                elif "numberValue" in uev:
+                    if c in proj_cols and bg == "white":
+                        findings.append(
+                            f"[{title}!{coord}] Hardcoded constant {uev['numberValue']!r} in projected column; drive from Assumptions or formula."
+                        )
+                    if check_colors and bg in ("white", "yellow"):
+                        tf = eff.get("textFormat") or {}
+                        fg_hex = gsheets_rgb_to_hex(tf.get("foregroundColor"))
+                        if not _rgb_matches(fg_hex, COLOR_BLUE_INPUT, tol=1):
+                            findings.append(
+                                f"[{title}!{coord}] Hardcoded numeric input {uev['numberValue']!r} must be BIWS Blue #{COLOR_BLUE_INPUT}, got #{fg_hex or '000000'}."
+                            )
     return findings
-
-
-def _col_idx_to_letter(col_idx: int) -> str:
-    res = []
-    while col_idx > 0:
-        col_idx, rem = divmod(col_idx - 1, 26)
-        res.append(chr(65 + rem))
-    return "".join(reversed(res))
 
 
 def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
@@ -884,7 +1040,6 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
             }
         )
 
-        # Column widths (Excel character width -> Google Sheets pixels)
         for col_idx in range(1, ws.max_column + 1):
             col_let = _col_idx_to_letter(col_idx)
             w = ws.column_dimensions[col_let].width
@@ -892,7 +1047,6 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                 px = max(24, int(round(float(w) * 7.5 + 5)))
                 batch_requests.append(gsheets_column_width_request(sid, col_idx, px))
 
-        # Merged cell ranges
         for rng in ws.merged_cells.ranges:
             batch_requests.append(
                 {
@@ -903,7 +1057,6 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                 }
             )
 
-        # Cell values, formulas, formats, and borders
         row_payloads = []
         for r in range(1, ws.max_row + 1):
             val_cells = []
@@ -927,13 +1080,11 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                         c_dict["userEnteredValue"] = {"stringValue": str(v)}
 
                 uef: dict[str, Any] = {}
-                # Fill
                 if cell.fill and cell.fill.fill_type == "solid":
                     fg = getattr(cell.fill.start_color, "rgb", None)
                     if isinstance(fg, str) and fg not in ("00000000", ""):
                         uef["backgroundColor"] = hex_to_gsheets_rgb(fg)
 
-                # Font & ToC #gid hyperlink translation
                 if cell.font:
                     tf: dict[str, Any] = {
                         "fontFamily": cell.font.name or FONT_FAMILY,
@@ -956,7 +1107,6 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                             tf["link"] = {"uri": tgt}
                     uef["textFormat"] = tf
 
-                # Alignment
                 if cell.alignment:
                     if cell.alignment.horizontal:
                         h_map = {"left": "LEFT", "center": "CENTER", "right": "RIGHT"}
@@ -967,12 +1117,10 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                         if cell.alignment.vertical in v_map:
                             uef["verticalAlignment"] = v_map[cell.alignment.vertical]
 
-                # Number Format
                 nf = excel_fmt_to_gsheets(cell.number_format)
                 if nf:
                     uef["numberFormat"] = nf
 
-                # Borders
                 if cell.border:
                     b_dict: dict[str, Any] = {}
                     for side_name in ("top", "bottom", "left", "right"):
@@ -1007,7 +1155,6 @@ def xlsx_to_gsheets_payloads(xlsx_path: str | Path) -> dict[str, Any]:
                 }
             )
 
-    # Also build an includeGridData-compatible structure so audit_gsheets_model can verify immediately
     simulated_grid = {
         "properties": {"title": Path(xlsx_path).stem},
         "sheets": [
@@ -1050,11 +1197,12 @@ def _cli() -> None:
     parser.add_argument("--from-xlsx", help="Path to an audited BIWS .xlsx file to compile into Google Sheets API v4 JSON.")
     parser.add_argument("--out-json", help="Optional output path for the generated Google Sheets API v4 payload JSON.")
     parser.add_argument("--audit-json", help="Path to a Google Sheets spreadsheets.get(includeGridData=True) JSON file to audit.")
+    parser.add_argument("--check-colors", action="store_true", help="Also audit cell-provenance font colors (#0000FF/#00B050/#000000/#FF0000).")
     args = parser.parse_args()
 
     if args.from_xlsx:
         payloads = xlsx_to_gsheets_payloads(args.from_xlsx)
-        issues = audit_gsheets_model(payloads["grid_snapshot"])
+        issues = audit_gsheets_model(payloads["grid_snapshot"], check_colors=args.check_colors)
         if issues:
             for item in issues:
                 print(f"GSHEETS MD AUDIT ISSUE: {item}")
@@ -1081,7 +1229,7 @@ def _cli() -> None:
 
     if args.audit_json:
         data = json.loads(Path(args.audit_json).read_text(encoding="utf-8"))
-        issues = audit_gsheets_model(data)
+        issues = audit_gsheets_model(data, check_colors=args.check_colors)
         if issues:
             for item in issues:
                 print(f"GSHEETS MD AUDIT ISSUE: {item}")
