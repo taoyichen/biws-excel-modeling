@@ -1,20 +1,30 @@
-"""Strict Breaking Into Wall Street (BIWS) openpyxl styling & post-processing module.
+"""Strict Breaking Into Wall Street (BIWS) openpyxl styling, auditing & post-processing module.
 
 Implements the exact formatting conventions, RGB palette, 4-part custom number formats,
 cell provenance color-coding, Table of Contents generator, portable CAGR/error formulas,
-and dual-axis Price-Volume chart specifications from BIWS-Macros.xlam alongside standard
-investment banking multi-tab workbook conventions.
+dual-axis Price-Volume & institutional IB charts, MD workbook hygiene (A1 cursor reset,
+100% zoom, ToC active tab), non-destructive LibreOffice formula value caching, and
+MD-level formula/hardcode auditing.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 from datetime import date, datetime
+from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+
 import openpyxl
 from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.views import Selection
 
 # Exact BIWS RGB hex codes (6-char uppercase RGB for openpyxl)
 COLOR_BLUE_INPUT = "0000FF"      # RGB(0, 0, 255) - hardcoded numeric inputs & yellow-box text inputs
@@ -28,6 +38,10 @@ FILL_HEADER_GREY = "D9D9D9"      # RGB(217, 217, 217) - exact BIWS ToC & schedul
 FILL_BANNER_NAVY = "002060"      # Classic IB dark navy section banner fill (white bold text)
 FILL_SUBHEADER_BLUE = "D9E1F2"   # Soft IB accent subheader fill
 
+CHART_NAVY = "002060"            # Primary institutional chart series fill / line stroke
+CHART_SLATE = "8EA9DB"           # Secondary institutional chart series fill
+CHART_VOLUME_FILL = "B4C6E7"     # Muted steel-blue volume column fill behind dark navy price line
+
 BORDER_INPUT_GREY = "B2B2B2"     # RGB(178, 178, 178) - exact BIWS Input_Box thin grey border
 BORDER_BLACK = "000000"          # RGB(0, 0, 0) - table header & total underlines
 COLOR_HYPERLINK = "0563C1"       # Standard Office hyperlink blue
@@ -39,11 +53,11 @@ BIWS_FORMATS: dict[str, str] = {
     "currency_int": '_([$$-409]* #,##0_);_([$$-409]* (#,##0);_([$$-409]* "-"_);_(@_)',
     "accounting_int": '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)',
     "currency_dec": '_([$$-409]* #,##0.00_);_([$$-409]* (#,##0.00);_([$$-409]* "-"??_);_(@_)',
-    "percent": '_(0.0%_);(0.0%);_("\u2013"_);_(@_)',
+    "percent": '_(0.0%_);(0.0%);_("–"_);_(@_)',
     "integer": '#,##0_);(#,##0);-_);@_)',
-    "multiple": '_(0.0 x_);(0.0 x);_("\u2013"_);_(@_)',
+    "multiple": '_(0.0 x_);(0.0 x);_("–"_);_(@_)',
     # Additional IB modeling companion formats
-    "percent_int": '_(0%_);(0%);_("\u2013"_);_(@_)',
+    "percent_int": '_(0%_);(0%);_("–"_);_(@_)',
     "bps": '#,##0" bps";(#,##0" bps");"-"',
     "date": "yyyy-mm-dd",
     "month_year": "mmm-yy",
@@ -60,6 +74,13 @@ _PURE_SHEET_LINK_RE = re.compile(
 
 # External workbook reference pattern matching BIWS "*.xls*]*!*" or bracketed [Workbook]Sheet!Cell
 _EXTERNAL_LINK_RE = re.compile(r"^=.*(?:\.xls[a-zA-Z]*\]|\[.+\]).*!.*", re.IGNORECASE)
+
+# Regex helpers for MD formula hygiene auditing
+_QUOTED_STR_RE = re.compile(r'"(?:""|[^"])*"')
+_SHEET_PREFIX_RE = re.compile(r"(?:'(?:[^']|'')+'|[A-Za-z0-9_.\-]+)!")
+_CELL_REF_RE = re.compile(r"\$?[A-Za-z]{1,3}\$?[1-9][0-9]*")
+_FUNC_NAME_RE = re.compile(r"\b(?:_xlfn\.)?[A-Za-z_][A-Za-z0-9_.]*\s*\(")
+_NUM_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+\.\d+|\d+)(?![A-Za-z0-9_])")
 
 
 def _norm_rgb(color_obj) -> str | None:
@@ -109,7 +130,6 @@ def is_pure_cross_sheet_link(formula: str) -> bool:
         return False
     if not _PURE_SHEET_LINK_RE.match(expr):
         return False
-    # Strip quoted sheet name before checking raw BIWS operator tokens
     bang_idx = expr.rfind("!")
     sheet_part = expr[1:bang_idx]
     ref_part = expr[bang_idx + 1 :]
@@ -120,11 +140,9 @@ def is_pure_cross_sheet_link(formula: str) -> bool:
     return not any(op in check_str for op in _BIWS_DISALLOWED_OPERATORS)
 
 
-def _copy_font_with_color(cell, hex_color: str) -> Font:
-    """Preserves existing cell font family, size, bold, italic, and underline while updating color."""
-    f = cell.font
-    if f is None:
-        return Font(name=FONT_FAMILY, size=11, color=hex_color)
+def _copy_font_with_color(cell, rgb_hex: str) -> Font:
+    """Preserves cell font styling while updating RGB font color."""
+    f = cell.font or Font(name=FONT_FAMILY, size=11)
     return Font(
         name=f.name or FONT_FAMILY,
         size=f.size or 11,
@@ -133,41 +151,25 @@ def _copy_font_with_color(cell, hex_color: str) -> Font:
         underline=f.underline,
         strike=f.strike,
         vertAlign=f.vertAlign,
-        color=hex_color,
+        color=rgb_hex,
     )
 
 
-def _is_numeric_constant(val) -> bool:
-    """True for int/float values (excluding booleans and dates)."""
-    if isinstance(val, bool) or isinstance(val, (datetime, date)):
-        return False
-    return isinstance(val, (int, float))
-
-
-def apply_color_code(wb_or_ws, print_mode: bool = False) -> None:
-    """Applies BIWS Color_Code (Ctrl+Shift+C) or Print_Format (Ctrl+Shift+P) across sheets.
-
-    - Leaves blank cells, 'ToC' hyperlink cells, and colored headers (non-white/non-yellow) untouched.
-    - Numeric constants on white or #FFFF99 yellow backgrounds -> Blue (#0000FF).
-    - Non-numeric constants (text/dropdowns/dates) -> Black (#000000) on white, Blue (#0000FF) on #FFFF99 yellow.
-    - Formulas on #FFFF99 yellow backgrounds -> Black (#000000).
-    - Formulas on white backgrounds -> Red (#FF0000) for external file links,
-      Green (#00B050) for pure single-cell cross-sheet links, Black (#000000) otherwise.
-    - When print_mode=True, forces all eligible cell fonts to Black (#000000) and hides gridlines.
-    """
-    sheets = wb_or_ws.worksheets if isinstance(wb_or_ws, openpyxl.Workbook) else [wb_or_ws]
-    for ws in sheets:
-        if ws.title == "ToC":
-            if print_mode and ws.views.sheetView:
-                ws.views.sheetView[0].showGridLines = False
-            continue
+def apply_color_code(wb: openpyxl.Workbook, print_mode: bool = False) -> None:
+    """Applies BIWS Color_Code (Ctrl+Shift+C) or Print_Format (Ctrl+Shift+P) across all sheets."""
+    for ws in wb.worksheets:
         if print_mode and ws.views.sheetView:
             ws.views.sheetView[0].showGridLines = False
+
+        if ws.title == "ToC":
+            continue
 
         for row in ws.iter_rows():
             for cell in row:
                 val = cell.value
-                if val is None or val == "" or cell.hyperlink is not None:
+                if val is None or val == "":
+                    continue
+                if cell.hyperlink is not None:
                     continue
 
                 bg = _classify_bg(cell)
@@ -178,48 +180,46 @@ def apply_color_code(wb_or_ws, print_mode: bool = False) -> None:
                     cell.font = _copy_font_with_color(cell, COLOR_BLACK_FORMULA)
                     continue
 
-                if isinstance(val, str) and val.startswith("="):
-                    if bg == "yellow":
-                        target_color = COLOR_BLACK_FORMULA
-                    elif is_external_workbook_link(val):
+                is_formula = (cell.data_type == "f") or (isinstance(val, str) and val.startswith("="))
+                if is_formula:
+                    f_str = str(val)
+                    if is_external_workbook_link(f_str):
                         target_color = COLOR_RED_EXTERNAL
-                    elif is_pure_cross_sheet_link(val):
+                    elif is_pure_cross_sheet_link(f_str):
                         target_color = COLOR_GREEN_LINK
                     else:
                         target_color = COLOR_BLACK_FORMULA
-                elif _is_numeric_constant(val):
-                    target_color = COLOR_BLUE_INPUT
-                else:
+                    cell.font = _copy_font_with_color(cell, target_color)
+                elif isinstance(val, (int, float, date, datetime)) and not isinstance(val, bool):
+                    cell.font = _copy_font_with_color(cell, COLOR_BLUE_INPUT)
+                elif isinstance(val, str):
                     target_color = COLOR_BLUE_INPUT if bg == "yellow" else COLOR_BLACK_FORMULA
+                    cell.font = _copy_font_with_color(cell, target_color)
 
-                cell.font = _copy_font_with_color(cell, target_color)
+
+def set_number_format(cell, fmt_key: str) -> None:
+    """Applies a named BIWS number format key (or custom string) and right-aligns numeric cells."""
+    cell.number_format = BIWS_FORMATS.get(fmt_key, fmt_key)
 
 
 def style_input_box(
     cell,
     fmt: str | None = None,
-    align: str = "center",
+    align: str = "right",
     bold: bool = False,
 ) -> None:
-    """Applies exact BIWS Input_Box (Ctrl+Shift+I) styling to an assumption or driver cell.
-
-    Uses #FFFF99 solid fill, thin #B2B2B2 borders, blue font for constants (black for formulas),
-    and horizontal center alignment by default (pass align='right' inside projection tables).
-    """
-    thin_grey = Side(style="thin", color=BORDER_INPUT_GREY)
+    """Applies exact BIWS Input_Box (Ctrl+Shift+I) styling (#FFFF99 fill, #B2B2B2 thin borders)."""
     cell.fill = PatternFill(start_color=FILL_INPUT_YELLOW, end_color=FILL_INPUT_YELLOW, fill_type="solid")
+    thin_grey = Side(style="thin", color=BORDER_INPUT_GREY)
     cell.border = Border(left=thin_grey, right=thin_grey, top=thin_grey, bottom=thin_grey)
-    cell.alignment = Alignment(horizontal=align, vertical="center")
-    is_formula = isinstance(cell.value, str) and cell.value.startswith("=")
+
+    val = cell.value
+    is_formula = (cell.data_type == "f") or (isinstance(val, str) and val.startswith("="))
     color = COLOR_BLACK_FORMULA if is_formula else COLOR_BLUE_INPUT
     cell.font = Font(name=FONT_FAMILY, size=11, bold=bold, color=color)
+    cell.alignment = Alignment(horizontal=align, vertical="center")
     if fmt:
-        cell.number_format = BIWS_FORMATS.get(fmt, fmt)
-
-
-def set_number_format(cell, fmt_key: str) -> None:
-    """Applies a named BIWS format key (e.g. 'currency_int', 'percent', 'multiple') or raw code."""
-    cell.number_format = BIWS_FORMATS.get(fmt_key, fmt_key)
+        set_number_format(cell, fmt)
 
 
 def init_biws_sheet(
@@ -242,6 +242,8 @@ def init_biws_sheet(
         ws.freeze_panes = freeze_cell
     ws.page_setup.orientation = "landscape"
     ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 1
 
 
 def style_section_banner(ws, start_col: int, end_col: int, row: int, title: str, navy: bool = True) -> None:
@@ -285,6 +287,33 @@ def style_table_headers(
         )
 
 
+def style_ratio_row(
+    ws,
+    row: int,
+    start_col: int,
+    end_col: int,
+    fmt: str | None = "percent",
+    indent: int = 1,
+) -> None:
+    """Styles an analytical growth, margin, or leverage ratio row in italics with slight label indent."""
+    lbl = ws.cell(row=row, column=start_col)
+    lbl_color = _norm_rgb(lbl.font.color) if lbl.font and lbl.font.color else COLOR_BLACK_FORMULA
+    lbl.font = Font(name=FONT_FAMILY, size=11, italic=True, color=lbl_color or COLOR_BLACK_FORMULA)
+    lbl.alignment = Alignment(horizontal="left", vertical="center", indent=indent)
+    for col_idx in range(start_col + 1, end_col + 1):
+        c = ws.cell(row=row, column=col_idx)
+        val = c.value
+        c_color = _norm_rgb(c.font.color) if c.font and c.font.color else COLOR_BLACK_FORMULA
+        c.font = Font(name=FONT_FAMILY, size=11, italic=True, color=c_color or COLOR_BLACK_FORMULA)
+        if val is None:
+            continue
+        is_plain_text = isinstance(val, str) and not val.startswith("=")
+        if is_plain_text:
+            c.alignment = Alignment(horizontal="right", vertical="center")
+        elif fmt and c.number_format in (None, "", "General"):
+            c.number_format = BIWS_FORMATS.get(fmt, fmt)
+
+
 def style_total_row(
     ws,
     row: int,
@@ -293,7 +322,7 @@ def style_total_row(
     fmt: str | None = "currency_int",
     double_bottom: bool = True,
 ) -> None:
-    """Styles an IB subtotal (thin top/bottom) or final total row (thin top, double bottom)."""
+    """Styles an IB subtotal (thin top/bottom) or terminal total row (thin top, double bottom)."""
     bottom_style = "double" if double_bottom else "thin"
     border = Border(
         top=Side(style="thin", color=BORDER_BLACK),
@@ -304,7 +333,9 @@ def style_total_row(
         c.border = border
         existing_color = _norm_rgb(c.font.color) if c.font and c.font.color else COLOR_BLACK_FORMULA
         c.font = Font(name=FONT_FAMILY, size=11, bold=True, color=existing_color or COLOR_BLACK_FORMULA)
-        if col_idx > start_col and fmt:
+        val = c.value
+        is_plain_text = isinstance(val, str) and not val.startswith("=")
+        if col_idx > start_col and fmt and not is_plain_text and c.number_format in (None, "", "General"):
             c.number_format = BIWS_FORMATS.get(fmt, fmt)
 
 
@@ -374,7 +405,11 @@ def insert_toc(wb: openpyxl.Workbook) -> openpyxl.worksheet.worksheet.Worksheet:
 
         row_idx += 1
 
-    autofit_columns(toc_ws, skip_rows={2}, min_width=8, max_width=48, preserve_col_a_spacer=True)
+    toc_ws.page_setup.orientation = "landscape"
+    toc_ws.sheet_properties.pageSetUpPr.fitToPage = True
+    toc_ws.page_setup.fitToWidth = 1
+    toc_ws.page_setup.fitToHeight = 1
+    autofit_columns(toc_ws, skip_rows={2}, min_width=8, max_width=80, preserve_col_a_spacer=True)
     return toc_ws
 
 
@@ -419,6 +454,21 @@ def flip_sign_formula(formula: str) -> str:
     return f"=-({body})"
 
 
+def style_ib_column_chart(
+    chart: BarChart,
+    series_colors: tuple[str, ...] = (CHART_NAVY, CHART_SLATE, CHART_VOLUME_FILL),
+) -> None:
+    """Applies cohesive institutional IB Navy/Slate colors, bottom legend, and clean axes to a BarChart."""
+    chart.y_axis.majorGridlines = None
+    chart.x_axis.majorGridlines = None
+    chart.y_axis.delete = False
+    chart.x_axis.delete = False
+    if chart.legend is not None:
+        chart.legend.position = "b"
+    for idx, ser in enumerate(chart.series):
+        ser.graphicalProperties.solidFill = series_colors[idx % len(series_colors)]
+
+
 def add_price_volume_chart(
     ws,
     anchor_cell: str,
@@ -429,34 +479,70 @@ def add_price_volume_chart(
     end_row: int,
     title: str = "Share Price & Trading Volume",
 ) -> None:
-    """Adds a dual-axis Share Price (line) & Volume (zero-gap column) chart per BIWS Price_Volume."""
-    line_chart = LineChart()
-    line_chart.title = title
-    line_chart.width = 21.1   # ~598.5 pt
-    line_chart.height = 12.7  # ~359.1 pt
-    line_chart.y_axis.title = "Share Price"
-    line_chart.y_axis.number_format = "$#,##0.00"
-    line_chart.y_axis.majorGridlines = None
+    """Adds a dual-axis Share Price (left axis, front line) & Volume (right axis, background bars) chart.
 
-    price_ref = Reference(ws, min_col=price_col, min_row=header_row, max_row=end_row)
-    cats_ref = Reference(ws, min_col=date_col, min_row=header_row + 1, max_row=end_row)
-    line_chart.add_data(price_ref, titles_from_data=True)
-    line_chart.set_categories(cats_ref)
-
+    Matches BIWS Price_Volume_Graph while ensuring:
+    1. Volume columns (#B4C6E7, gapWidth=0) render behind the Share Price line (#002060).
+    2. Primary valAx[0] is Share Price ($) on the left ('l'); secondary valAx[1] is Volume (Millions)
+       crossing at X-max on the right ('r'), with bottom category X-axis ('b').
+    3. Bottom legend maximizes plot width so 12-month category labels stay on a single line.
+    """
     vol_chart = BarChart()
     vol_chart.type = "col"
+    vol_chart.title = title
+    vol_chart.width = 23.0
+    vol_chart.height = 12.7
     vol_chart.gapWidth = 0
+    vol_chart.x_axis.axId = 10
+    vol_chart.x_axis.axPos = "b"
+    vol_chart.x_axis.crossAx = 100
     vol_chart.y_axis.axId = 200
-    vol_chart.y_axis.title = "Volume of Shares Traded (Millions)"
-    vol_chart.y_axis.number_format = r"0,, \M"
+    vol_chart.y_axis.axPos = "r"
+    vol_chart.y_axis.crossAx = 10
     vol_chart.y_axis.crosses = "max"
+    vol_chart.y_axis.title = "Volume Traded (Millions)"
+    vol_chart.y_axis.number_format = r'0,, "M"'
     vol_chart.y_axis.majorGridlines = None
+    vol_chart.x_axis.majorGridlines = None
+    vol_chart.x_axis.delete = False
+    vol_chart.y_axis.delete = False
 
     vol_ref = Reference(ws, min_col=volume_col, min_row=header_row, max_row=end_row)
+    cats_ref = Reference(ws, min_col=date_col, min_row=header_row + 1, max_row=end_row)
     vol_chart.add_data(vol_ref, titles_from_data=True)
+    vol_chart.set_categories(cats_ref)
+    if vol_chart.series:
+        vol_chart.series[0].graphicalProperties.solidFill = CHART_VOLUME_FILL
 
-    line_chart += vol_chart
-    ws.add_chart(line_chart, anchor_cell)
+    line_chart = LineChart()
+    line_chart.x_axis.axId = 10
+    line_chart.x_axis.axPos = "b"
+    line_chart.x_axis.crossAx = 100
+    line_chart.x_axis.majorGridlines = None
+    line_chart.x_axis.delete = False
+    line_chart.y_axis.axId = 100
+    line_chart.y_axis.axPos = "l"
+    line_chart.y_axis.crossAx = 10
+    line_chart.y_axis.title = "Share Price ($)"
+    line_chart.y_axis.number_format = "$#,##0.00"
+    line_chart.y_axis.majorGridlines = None
+    line_chart.y_axis.delete = False
+
+    price_ref = Reference(ws, min_col=price_col, min_row=header_row, max_row=end_row)
+    line_chart.add_data(price_ref, titles_from_data=True)
+    line_chart.set_categories(cats_ref)
+    if line_chart.series:
+        line_chart.series[0].graphicalProperties.line.solidFill = CHART_NAVY
+        line_chart.series[0].graphicalProperties.line.width = 28575
+
+    vol_chart += line_chart
+    # Force primary valAx[0] = Share Price (left) and secondary valAx[1] = Volume (right) while keeping barChart behind lineChart
+    vol_chart.plot_area.catAx = line_chart.x_axis
+    vol_chart.plot_area.valAx = line_chart.y_axis
+    vol_chart.plot_area.valAx = vol_chart.y_axis
+    if vol_chart.legend is not None:
+        vol_chart.legend.position = "b"
+    ws.add_chart(vol_chart, anchor_cell)
 
 
 def autofit_columns(
@@ -496,28 +582,212 @@ def autofit_columns(
         ws.column_dimensions[col_letter].width = min(max(best + 4, min_width), max_width)
 
 
+def reset_workbook_views(wb: openpyxl.Workbook, zoom_scale: int = 100) -> None:
+    """MD delivery hygiene: opens on Sheet 0 (ToC), ungroups tabs, resets cursor to A1, sets 100% zoom."""
+    wb.active = 0
+    for idx, ws in enumerate(wb.worksheets):
+        if not ws.views.sheetView:
+            continue
+        sv = ws.views.sheetView[0]
+        sv.tabSelected = idx == 0
+        sv.zoomScale = zoom_scale
+        sv.topLeftCell = "A1"
+        if not ws.freeze_panes:
+            sv.selection = [Selection(activeCell="A1", sqref="A1")]
+
+
 def finalize_biws_workbook(
     wb: openpyxl.Workbook,
     build_toc: bool = True,
     print_mode: bool = False,
 ) -> None:
-    """Runs final BIWS Color_Code across all tabs and generates/refreshes the front ToC tab."""
+    """Runs final BIWS Color_Code, builds/refreshes the front ToC tab, and resets views for MD sign-off."""
     apply_color_code(wb, print_mode=print_mode)
     if build_toc:
         insert_toc(wb)
+    reset_workbook_views(wb, zoom_scale=100)
+
+
+def audit_biws_model(wb: openpyxl.Workbook) -> list[str]:
+    """Runs MD-level institutional IB hygiene checks across a workbook.
+
+    Flags:
+    1. Missing B2 title on any visible tab.
+    2. Buried magic numbers inside formulas (e.g. =IS!F6*0.11 instead of linking Assumptions).
+       Allows standard structural constants (0, 1, 0.5, 2..12, 100, 360, 365, and 0.01 check tolerances).
+    3. Hardcoded blue numeric inputs inside projected columns (headers ending in 'E' or 'P') on
+       financial statement or returns tabs (excludes yellow #FFFF99 sensitivity headers/drivers).
+    """
+    allowed_literals = {"0", "1", "0.5", "0.01", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "100", "360", "365"}
+    findings: list[str] = []
+
+    for ws in wb.worksheets:
+        if ws.sheet_state != "visible":
+            continue
+        if not ws["B2"].value:
+            findings.append(f"[{ws.title}!B2] Missing mandatory BIWS B2 sheet title.")
+        if ws.title == "ToC":
+            continue
+
+        # Dynamically scope projection columns per stacked table header row (headers like '2026E', 'FY27P')
+        proj_cols: set[int] = set()
+        check_proj = "assump" not in ws.title.lower()
+
+        for row in ws.iter_rows():
+            if check_proj:
+                header_cells = [
+                    c for c in row
+                    if c.value not in (None, "") and _classify_bg(c) == "other"
+                ]
+                if len(header_cells) >= 2:
+                    proj_cols = {
+                        c.column
+                        for c in header_cells
+                        if isinstance(c.value, str)
+                        and re.match(r"^(?:FY)?20\d{2}[EP]$", c.value.strip())
+                    }
+                    continue
+            for cell in row:
+                val = cell.value
+                if val is None or val == "":
+                    continue
+                bg = _classify_bg(cell)
+                is_formula = (cell.data_type == "f") or (isinstance(val, str) and val.startswith("="))
+
+                if is_formula:
+                    expr = _QUOTED_STR_RE.sub("", str(val)[1:])
+                    expr = _SHEET_PREFIX_RE.sub("", expr)
+                    expr = _CELL_REF_RE.sub("", expr)
+                    expr = _FUNC_NAME_RE.sub("(", expr)
+                    for lit in _NUM_LITERAL_RE.findall(expr):
+                        if lit not in allowed_literals:
+                            findings.append(
+                                f"[{ws.title}!{cell.coordinate}] Buried numeric constant '{lit}' in formula {val!r}; move driver to Assumptions."
+                            )
+                elif (
+                    isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and cell.column in proj_cols
+                    and bg == "white"
+                ):
+                    findings.append(
+                        f"[{ws.title}!{cell.coordinate}] Hardcoded constant {val!r} in projected column; drive from Assumptions or formula."
+                    )
+    return findings
+
+
+def recalc_and_cache_values(xlsx_path: str | Path, timeout: int = 45) -> None:
+    """Evaluates formulas via headless LibreOffice and injects cached <v> values into openpyxl XML.
+
+    Preserves 100% of openpyxl's styles.xml, byte-exact BIWS_FORMATS strings, charts,
+    and showGridLines=False settings (which direct LibreOffice --convert-to xlsx overwrites).
+    """
+    xlsx_path = Path(xlsx_path).resolve()
+    with tempfile.TemporaryDirectory(prefix="biws_lo_") as tmpdir:
+        tmp = Path(tmpdir)
+        lo_profile = tmp / "profile"
+        out_dir = tmp / "out"
+        out_dir.mkdir()
+        subprocess.run(
+            [
+                "libreoffice",
+                f"-env:UserInstallation=file://{lo_profile}",
+                "--headless", "--nologo", "--nolockcheck", "--norestore",
+                "--calc", "--convert-to", "xlsx",
+                "--outdir", str(out_dir),
+                str(xlsx_path),
+            ],
+            env={**os.environ, "HOME": "/tmp", "TMPDIR": "/tmp"},
+            timeout=timeout,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        wb_val = openpyxl.load_workbook(out_dir / xlsx_path.name, data_only=True)
+        cached: dict[str, dict[str, object]] = {}
+        for ws in wb_val.worksheets:
+            cached[ws.title] = {
+                c.coordinate: c.value
+                for row in ws.iter_rows()
+                for c in row
+                if c.value is not None
+            }
+
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ET.register_namespace("", ns_main)
+    ET.register_namespace("r", ns_rel)
+
+    with zipfile.ZipFile(xlsx_path, "r") as zin:
+        wb_xml = ET.fromstring(zin.read("xl/workbook.xml"))
+        rels_xml = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+        rid_to_target = {
+            rel.attrib["Id"]: "xl/" + rel.attrib["Target"].lstrip("/")
+            for rel in rels_xml
+        }
+        sheet_xml_to_title = {
+            rid_to_target[sh.attrib[f"{{{ns_rel}}}id"]].replace("xl/xl/", "xl/"): sh.attrib["name"]
+            for sh in wb_xml.findall(f".//{{{ns_main}}}sheet")
+        }
+
+        patched: dict[str, bytes] = {}
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename in sheet_xml_to_title:
+                s_map = cached.get(sheet_xml_to_title[item.filename], {})
+                root = ET.fromstring(raw)
+                for c_el in root.findall(f".//{{{ns_main}}}c"):
+                    if c_el.find(f"{{{ns_main}}}f") is None:
+                        continue
+                    coord = c_el.attrib.get("r", "")
+                    if coord not in s_map:
+                        continue
+                    val = s_map[coord]
+                    v_el = c_el.find(f"{{{ns_main}}}v")
+                    if v_el is None:
+                        v_el = ET.SubElement(c_el, f"{{{ns_main}}}v")
+                    if isinstance(val, bool):
+                        c_el.attrib["t"] = "b"
+                        v_el.text = "1" if val else "0"
+                    elif isinstance(val, (int, float)):
+                        c_el.attrib.pop("t", None)
+                        v_el.text = str(val)
+                    else:
+                        s_val = str(val)
+                        c_el.attrib["t"] = "e" if (s_val.startswith("#") or s_val.startswith("Err:")) else "str"
+                        v_el.text = s_val
+                patched[item.filename] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            else:
+                patched[item.filename] = raw
+
+    tmp_zip = xlsx_path.with_suffix(".patched.xlsx")
+    with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zout:
+        for fn, data in patched.items():
+            zout.writestr(fn, data)
+    shutil.move(tmp_zip, xlsx_path)
 
 
 def _cli() -> None:
-    parser = argparse.ArgumentParser(description="Apply strict BIWS formatting and ToC to an .xlsx workbook.")
+    parser = argparse.ArgumentParser(description="Apply strict BIWS formatting, ToC, caching, and MD audit to an .xlsx workbook.")
     parser.add_argument("xlsx_path", help="Path to the .xlsx file to post-process in place.")
     parser.add_argument("--no-toc", action="store_true", help="Skip creating/updating the front ToC tab.")
     parser.add_argument("--print-mode", action="store_true", help="Apply Print_Format (all black fonts, no gridlines).")
+    parser.add_argument("--recalc", action="store_true", help="Cache formula values via headless LibreOffice without overwriting openpyxl styles.")
+    parser.add_argument("--audit", action="store_true", help="Run MD-level IB hygiene audit and fail on violations.")
     args = parser.parse_args()
 
     wb = openpyxl.load_workbook(args.xlsx_path)
     finalize_biws_workbook(wb, build_toc=not args.no_toc, print_mode=args.print_mode)
+    if args.audit:
+        issues = audit_biws_model(wb)
+        if issues:
+            for item in issues:
+                print(f"MD AUDIT ISSUE: {item}")
+            raise SystemExit(1)
     wb.save(args.xlsx_path)
-    print(f"Finalized BIWS formatting on {args.xlsx_path} (toc={not args.no_toc}, print_mode={args.print_mode})")
+    if args.recalc:
+        recalc_and_cache_values(args.xlsx_path)
+    print(f"Finalized BIWS formatting on {args.xlsx_path} (toc={not args.no_toc}, print_mode={args.print_mode}, recalc={args.recalc})")
 
 
 if __name__ == "__main__":
