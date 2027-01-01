@@ -44,10 +44,11 @@ GSHEETS_BIWS_FORMATS: dict[str, tuple[str, str]] = {
     "currency_dec1": ("NUMBER", '_("$"* #,##0.0_);_("$"* (#,##0.0);_("$"* "-"_);_(@_)'),
     "accounting_dec1": ("NUMBER", '_(* #,##0.0_);_(* (#,##0.0);_(* "-"_);_(@_)'),
     "currency_dec": ("NUMBER", '_("$"* #,##0.00_);_("$"* (#,##0.00);_("$"* "-"??_);_(@_)'),
-    "percent": ("NUMBER", '_(0.0%_);(0.0%);_("\u2013"_);_(@_)'),
+    "accounting_dec": ("NUMBER", '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'),
+    "percent": ("NUMBER", '_(0.0%_);(0.0%);_("–"_);_(@_)'),
     "integer": ("NUMBER", '#,##0_);(#,##0);-_);@_)'),
-    "multiple": ("NUMBER", '_(0.0" x"_);(0.0" x");_("\u2013"_);_(@_)'),
-    "percent_int": ("NUMBER", '_(0%_);(0%);_("\u2013"_);_(@_)'),
+    "multiple": ("NUMBER", '_(0.0" x"_);(0.0" x");_("–"_);_(@_)'),
+    "percent_int": ("NUMBER", '_(0%_);(0%);_("–"_);_(@_)'),
     "bps": ("NUMBER", '#,##0" bps";(#,##0" bps");"-"'),
     "date": ("DATE", "yyyy-mm-dd"),
     "month_year": ("DATE", "mmm-yy"),
@@ -82,7 +83,7 @@ _ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#ERR
 def hex_to_gsheets_rgb(rgb_hex: str) -> dict[str, float]:
     """Converts a 6-char hex string ('00B050') to a Google Sheets API v4 Color dict (0.0..1.0 floats).
 
-    Uses 8-decimal precision (e.g. 80 / 255 -> 0.3137255 instead of 6-decimal 0.313725) so
+    Uses 8-decimal precision (e.g. 80 / 255 = 0.31372549 instead of 6-decimal 0.313725) so
     Google Sheets .xlsx export does not truncate int(0.313725 * 255) = 79 (0x4F -> #00B04F),
     preserving exact RGB equality with desktop BIWS-Macros.xlam.
     """

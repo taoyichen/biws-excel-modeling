@@ -55,11 +55,12 @@ BIWS_FORMATS: dict[str, str] = {
     "currency_dec1": '_([$$-409]* #,##0.0_);_([$$-409]* (#,##0.0);_([$$-409]* "-"_);_(@_)',
     "accounting_dec1": '_(* #,##0.0_);_(* (#,##0.0);_(* "-"_);_(@_)',
     "currency_dec": '_([$$-409]* #,##0.00_);_([$$-409]* (#,##0.00);_([$$-409]* "-"??_);_(@_)',
-    "percent": '_(0.0%_);(0.0%);_("\u2013"_);_(@_)',
+    "accounting_dec": '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)',
+    "percent": '_(0.0%_);(0.0%);_("–"_);_(@_)',
     "integer": '#,##0_);(#,##0);-_);@_)',
-    "multiple": '_(0.0 x_);(0.0 x);_("\u2013"_);_(@_)',
+    "multiple": '_(0.0 x_);(0.0 x);_("–"_);_(@_)',
     # Additional IB modeling companion formats
-    "percent_int": '_(0%_);(0%);_("\u2013"_);_(@_)',
+    "percent_int": '_(0%_);(0%);_("–"_);_(@_)',
     "bps": '#,##0" bps";(#,##0" bps");"-"',
     "date": "yyyy-mm-dd",
     "month_year": "mmm-yy",
@@ -227,8 +228,13 @@ def apply_color_code(wb: openpyxl.Workbook, print_mode: bool = False) -> None:
 
 
 def set_number_format(cell, fmt_key: str) -> None:
-    """Applies a named BIWS number format key (or custom string) and right-aligns numeric cells."""
-    cell.number_format = BIWS_FORMATS.get(fmt_key, fmt_key)
+    """Applies a named BIWS number format key (or validated custom mask), rejecting unknown snake_case keys."""
+    if fmt_key in BIWS_FORMATS:
+        cell.number_format = BIWS_FORMATS[fmt_key]
+        return
+    if re.match(r"^[a-z][a-z0-9_]*$", fmt_key):
+        raise ValueError(f"Unknown BIWS number format key {fmt_key!r}; valid keys: {sorted(BIWS_FORMATS)}")
+    cell.number_format = fmt_key
 
 
 def style_input_box(
@@ -338,9 +344,10 @@ def style_ratio_row(
             continue
         is_plain_text = isinstance(val, str) and not val.startswith("=")
         if is_plain_text:
-            c.alignment = Alignment(horizontal="right", vertical="center")
+            if val.strip() in ("–", "-", "N/A"):
+                c.alignment = Alignment(horizontal="right", vertical="center")
         elif fmt and c.number_format in (None, "", "General"):
-            c.number_format = BIWS_FORMATS.get(fmt, fmt)
+            set_number_format(c, fmt)
 
 
 def style_total_row(
@@ -365,7 +372,7 @@ def style_total_row(
         val = c.value
         is_plain_text = isinstance(val, str) and not val.startswith("=")
         if col_idx > start_col and fmt and not is_plain_text and c.number_format in (None, "", "General"):
-            c.number_format = BIWS_FORMATS.get(fmt, fmt)
+            set_number_format(c, fmt)
 
 
 def insert_toc(wb: openpyxl.Workbook) -> openpyxl.worksheet.worksheet.Worksheet:
@@ -432,7 +439,7 @@ def insert_toc(wb: openpyxl.Workbook) -> openpyxl.worksheet.worksheet.Worksheet:
     toc_ws.sheet_properties.pageSetUpPr.fitToPage = True
     toc_ws.page_setup.fitToWidth = 1
     toc_ws.page_setup.fitToHeight = 1
-    autofit_columns(toc_ws, skip_rows={2}, min_width=8, max_width=80, preserve_col_a_spacer=True)
+    autofit_columns(toc_ws, skip_rows={2}, min_width=8, max_width=105, preserve_col_a_spacer=True)
     return toc_ws
 
 
@@ -497,13 +504,24 @@ def add_price_volume_chart(
     header_row: int,
     end_row: int,
     title: str = "Share Price & Trading Volume",
+    data_ws=None,
+    width: float = 21.0,
+    height: float = 12.0,
 ) -> None:
     """Adds a dual-axis Share Price (left axis, front line) & Volume (right axis, background bars) chart."""
+    from openpyxl.chart.text import RichText
+    from openpyxl.drawing.text import CharacterProperties, Paragraph, ParagraphProperties
+
+    src_ws = data_ws if data_ws is not None else ws
+    compact_ticks = RichText(
+        p=[Paragraph(pPr=ParagraphProperties(defRPr=CharacterProperties(sz=800)), endParaRPr=CharacterProperties(sz=800))]
+    )
+
     vol_chart = BarChart()
     vol_chart.type = "col"
     vol_chart.title = title
-    vol_chart.width = 23.0
-    vol_chart.height = 12.7
+    vol_chart.width = width
+    vol_chart.height = height
     vol_chart.gapWidth = 0
     vol_chart.x_axis.axId = 10
     vol_chart.x_axis.axPos = "b"
@@ -519,8 +537,9 @@ def add_price_volume_chart(
     vol_chart.x_axis.delete = False
     vol_chart.y_axis.delete = False
 
-    vol_ref = Reference(ws, min_col=volume_col, min_row=header_row, max_row=end_row)
-    cats_ref = Reference(ws, min_col=date_col, min_row=header_row + 1, max_row=end_row)
+    vol_chart.x_axis.txPr = compact_ticks
+    vol_ref = Reference(src_ws, min_col=volume_col, min_row=header_row, max_row=end_row)
+    cats_ref = Reference(src_ws, min_col=date_col, min_row=header_row + 1, max_row=end_row)
     vol_chart.add_data(vol_ref, titles_from_data=True)
     vol_chart.set_categories(cats_ref)
     if vol_chart.series:
@@ -540,7 +559,8 @@ def add_price_volume_chart(
     line_chart.y_axis.majorGridlines = None
     line_chart.y_axis.delete = False
 
-    price_ref = Reference(ws, min_col=price_col, min_row=header_row, max_row=end_row)
+    line_chart.x_axis.txPr = compact_ticks
+    price_ref = Reference(src_ws, min_col=price_col, min_row=header_row, max_row=end_row)
     line_chart.add_data(price_ref, titles_from_data=True)
     line_chart.set_categories(cats_ref)
     if line_chart.series:
@@ -559,11 +579,11 @@ def add_price_volume_chart(
 def autofit_columns(
     ws,
     skip_rows: set[int] | None = None,
-    min_width: int = 11,
-    max_width: int = 42,
+    min_width: int = 12,
+    max_width: int = 54,
     preserve_col_a_spacer: bool = True,
 ) -> None:
-    """Auto-fits worksheet column widths while ignoring B2/B3 titles and multi-column merges."""
+    """Auto-fits worksheet column widths (accounting for bold headers & dynamic TEXT formulas)."""
     if skip_rows is None:
         skip_rows = {1, 2, 3}
     merged_multi = {
@@ -586,10 +606,20 @@ def autofit_columns(
             if cell.row in skip_rows or cell.coordinate in merged_multi or cell.value is None:
                 continue
             s = str(cell.value)
+            is_bold = bool(cell.font and cell.font.bold)
             if s.startswith("="):
-                best = max(best, 12)
+                lits = _QUOTED_STR_RE.findall(s)
+                if lits and "&" in s:
+                    # Estimate rendered length of dynamic ="Label ("&TEXT(...)&")" strings
+                    lit_len = sum(max(0, len(tok) - 2) for tok in lits if "0" not in tok and "#" not in tok)
+                    est = lit_len + 7 * s.upper().count("TEXT(")
+                    char_w = int(round(est * (1.15 if is_bold else 1.05)))
+                    best = max(best, max(13, char_w))
+                else:
+                    best = max(best, 13)
             else:
-                best = max(best, len(s))
+                char_w = int(round(len(s) * (1.18 if is_bold else 1.02)))
+                best = max(best, char_w)
         ws.column_dimensions[col_letter].width = min(max(best + 4, min_width), max_width)
 
 
@@ -774,6 +804,38 @@ def audit_biws_model(
     return findings
 
 
+def _fix_dual_valax_order_xml(chart_xml_bytes: bytes) -> bytes:
+    """Orders <valAx axPos='l'> before <valAx axPos='r'> in dual-axis combo charts.
+
+    Keeps <barChart> before <lineChart> so the dark navy Share Price line renders in front of
+    the Volume bars, while preventing LibreOffice from swapping left/right Y-axis titles.
+    """
+    ns_c = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+    ns_a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    ET.register_namespace("", ns_c)
+    ET.register_namespace("a", ns_a)
+    root = ET.fromstring(chart_xml_bytes)
+    plot_area = root.find(f"{{{ns_c}}}chart/{{{ns_c}}}plotArea")
+    if plot_area is None:
+        return chart_xml_bytes
+    children = list(plot_area)
+    val_indices = [i for i, el in enumerate(children) if el.tag == f"{{{ns_c}}}valAx"]
+    if len(val_indices) == 2:
+        ax0, ax1 = children[val_indices[0]], children[val_indices[1]]
+        pos0 = ax0.find(f"{{{ns_c}}}axPos")
+        pos1 = ax1.find(f"{{{ns_c}}}axPos")
+        if (
+            pos0 is not None
+            and pos1 is not None
+            and pos0.attrib.get("val") == "r"
+            and pos1.attrib.get("val") == "l"
+        ):
+            plot_area[val_indices[0]] = ax1
+            plot_area[val_indices[1]] = ax0
+            return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return chart_xml_bytes
+
+
 def recalc_and_cache_values(xlsx_path: str | Path, timeout: int = 45) -> None:
     """Evaluates formulas via headless LibreOffice and injects cached <v> values into openpyxl XML.
 
@@ -855,6 +917,8 @@ def recalc_and_cache_values(xlsx_path: str | Path, timeout: int = 45) -> None:
                         c_el.attrib["t"] = "e" if (s_val.startswith("#") or s_val.startswith("Err:")) else "str"
                         v_el.text = s_val
                 patched[item.filename] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif item.filename.startswith("xl/charts/chart") and item.filename.endswith(".xml"):
+                patched[item.filename] = _fix_dual_valax_order_xml(raw)
             else:
                 patched[item.filename] = raw
 
